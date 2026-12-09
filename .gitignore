@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-shm
+*.db-wal
+*.log
+tests/sim_results*.json
+tests/windows_validation_results.json
