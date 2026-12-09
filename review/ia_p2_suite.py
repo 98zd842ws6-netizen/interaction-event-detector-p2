@@ -1,4 +1,4 @@
-import csv, os, shutil, subprocess, sys, time
+import csv, os, shutil, subprocess, sys
 
 ROOT="/tmp/ia_p2suite"
 BIN=os.environ.get("BIN","/tmp/ia_event_detector_p2f")
@@ -99,7 +99,6 @@ S26_OUT=os.path.join(ROOT,"S26_out")
 if os.path.isdir(S26_OUT): shutil.rmtree(S26_OUT)
 
 fails=[]; lines=[]
-T_SUITE_START=time.time()
 
 def ck(case,name,cond,detail=""):
     tag=f"{case}:{name}"
@@ -220,6 +219,7 @@ for case in CASES:
                    str([(x["closeReason"],x["isStageRecord"]) for x in p]))
                 if s and p:
                     # 归属校验：区间/帧数/pair/父事件必须与 S26 自身输入（0.00~1.00 五帧）吻合
+                    ck(case,"possible 归属本用例 pair",p[0]["pairKey"]=="1-2",p[0]["pairKey"])
                     ck(case,"sustained 归属本用例 pair",s[0]["pairKey"]=="1-2",s[0]["pairKey"])
                     ck(case,"sustained 区间=本用例 0.00~1.00",
                        near(s[0]["startActualTime"],0.00) and near(s[0]["endActualTime"],1.00),
@@ -235,10 +235,9 @@ for case in CASES:
                 ck(case,"pair 1-2 无 ended",
                    len([x for x in c if x["eventType"]=="proximity_candidate_ended" and x["pairKey"]=="1-2"])==0,
                    str([(x["pairKey"],x["startActualTime"]) for x in e]))
-                # 输出溯源：文件由本次运行写入 + stdout 计数与 CSV 行数一致
+                # 输出溯源：运行前已删除 S26_OUT，此处确认文件被本次运行重新写出，并与 stdout 计数交叉验证
                 f26=os.path.join(ROOT,"S26_out","events_p2.csv")
-                ck(case,"输出文件由本次运行生成",
-                   os.path.exists(f26) and os.path.getmtime(f26)>=T_SUITE_START-1e-3,f26)
+                ck(case,"输出文件存在",os.path.exists(f26),f26)
                 ck(case,"stdout 计数与 CSV 一致",
                    "sustained_proximity_candidate=1" in r.stdout and "p2Ended=0" in r.stdout,
                    r.stdout.split("p2EventsTotal=")[-1].split("\n")[0][:90] if "p2EventsTotal=" in r.stdout else "no p2EventsTotal")
