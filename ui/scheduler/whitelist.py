@@ -156,8 +156,9 @@ LORA_FILES = {
     "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
     "minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
 }
-SAMPLERS = {"euler", "piflow", "res_multistep", "dpmpp_2m", "ddim"}
-AUDIO_MODES = {"none", "off", "silent"}
+SAMPLERS = {"euler", "piflow", "res_multistep", "dpmpp_2m", "ddim",
+            "lcm", "er_sde", "euler_ancestral", "dpmpp_2m_sde", "dpmpp_3m_sde"}
+AUDIO_MODES = {"none", "off", "silent", "generate"}
 
 _OPERATION_TASKTYPE = {
     "render": "render",
@@ -257,22 +258,28 @@ def _build_render(argv: List[str], p: Dict[str, Any], out: str) -> Any:
             _float(part.strip(), "knots element", -10.0, 10.0)
         argv += ["--knots", knots]
 
-    size = _match(p.get("size", "640x384"), "size", r"\d{2,4}x\d{2,4}")
+    size = _match(p.get("size", "960x544"), "size", r"\d{2,4}x\d{2,4}")
     w, h = (int(x) for x in size.split("x"))
     if not (64 <= w <= 4096 and 64 <= h <= 4096):
         raise ValidationError("size: dimensions out of range")
     argv += ["--size", size]
 
-    if "frames" in p:
-        argv += ["--frames", _int(p["frames"], "frames", 1, 600)]
+    argv += ["--frames", _int(p.get("frames", 73), "frames", 1, 600)]
 
     seed = p.get("seed")
     if seed is not None and str(seed).lower() not in ("random", "-1", ""):
         argv += ["--seed", _int(seed, "seed", -1, 2147483647)]
 
-    argv += ["--audio", _enum(p.get("audio", "none"), "audio", AUDIO_MODES)]
-    if "soundscape" in p and str(p["soundscape"]).strip():
-        argv += ["--soundscape", _str(p["soundscape"], "soundscape", 1, 800)]
+    audio = _enum(p.get("audio", "none"), "audio", AUDIO_MODES)
+    if audio == "generate":
+        # server.py parity: audio is generated and the prompt carries the
+        # soundscape / no-music instructions (tela has no --soundscape flag).
+        scape = str(p.get("soundscape") or "").strip() or (
+            "Natural ambience that matches the scene, quiet and gentle.")
+        p["prompt"] = (str(p.get("prompt") or "").rstrip()
+                       + "\n\noverall_soundscape: " + scape
+                       + " No background music.\nnon_diegetic_music: N/A")
+    argv += ["--audio", audio]
 
     if "vram" in p:
         argv += ["--vram-budget", _match(p["vram"], "vram", r"\d+(?:\.\d+)?gb")]
@@ -293,7 +300,7 @@ def _build_with_images(argv: List[str], p: Dict[str, Any]) -> None:
             if not path.is_file():
                 raise ValidationError(f"{key}: file not present on disk")
             if key == "ref_image" and ":" not in name:
-                argv += [flag, str(path) + ":0.5mp"]
+                argv += [flag, str(path) + ":0.92mp"]
             else:
                 argv += [flag, str(path)]
 

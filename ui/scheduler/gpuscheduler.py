@@ -929,6 +929,65 @@ class RunningAttempt:
 
 # ---- HTTP layer -----------------------------------------------------------
 
+INDEX_HTML = """<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<title>Local AI Studio - 文生视频</title>
+<style>
+body{font-family:system-ui,Segoe UI,Microsoft YaHei;max-width:860px;margin:32px auto;padding:0 16px;color:#222}
+h1{font-size:22px}textarea{width:100%;height:96px;font:inherit;padding:8px}
+.row{display:flex;gap:12px;flex-wrap:wrap;margin:10px 0}
+label{font-size:13px;color:#555}input,select{font:inherit;padding:4px 6px;width:110px}
+button{padding:8px 18px;font:inherit;background:#1a6ee0;color:#fff;border:0;border-radius:6px;cursor:pointer}
+button:disabled{background:#999}#status{margin-top:14px;font-size:14px;white-space:pre-wrap}
+video{width:100%;margin-top:14px;background:#000;border-radius:6px}
+.hint{color:#777;font-size:12px}
+</style></head><body>
+<h1>Local AI Studio <span class="hint">GPU 调度器 · 文生视频（960x544 / 73 帧 / 4 步 anyflow）</span></h1>
+<textarea id="prompt" placeholder="输入提示词，例如：cinematic wide shot, a red fox walking through a snowy pine forest at dawn, mist, warm rim light, film grain">cinematic wide shot, a red fox walking through a snowy pine forest at dawn, mist, warm rim light, shallow depth of field, film grain, 35mm</textarea>
+<div class="row">
+<label>尺寸 <select id="size"><option>960x544</option><option>768x432</option><option>640x384</option><option>320x192</option></select></label>
+<label>帧数 <input id="frames" type="number" value="73" min="1" max="600"></label>
+<label>步数 <input id="steps" type="number" value="4" min="1" max="100"></label>
+<label>音频 <select id="audio"><option value="generate">generate</option><option value="none">none</option></select></label>
+<label>种子 <input id="seed" type="number" value="-1"></label>
+</div>
+<button id="go">生成</button>
+<div id="status">就绪</div>
+<video id="player" controls playsinline></video>
+<script>
+const CKPT="minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+const LORA="anyflow2_h3_t2va_33b_4step_bf16.safetensors:1.0:fold";
+const $=id=>document.getElementById(id);
+async function tick(id){
+  const r=await fetch("/api/tasks/"+id); const d=await r.json();
+  if(!d.ok){ $("status").textContent="查询失败: "+d.error; return; }
+  const t=d.task; $("status").textContent="状态: "+t.state+"  rc="+(t.returncode??"")+(t.error?"\n错误: "+t.error:"");
+  if(["success","failed","cancelled","interrupted"].includes(t.state)){
+    $("go").disabled=false;
+    if(t.state==="success" && t.output_path){
+      const name=t.output_path.split(/[\\/]/).pop();
+      $("player").src="/files/"+encodeURIComponent(name);
+      $("status").textContent+="\n输出: "+t.output_path;
+    }
+    return;
+  }
+  setTimeout(()=>tick(id),1500);
+}
+$("go").onclick=async()=>{
+  $("go").disabled=true; $("player").removeAttribute("src"); $("player").load();
+  const body={operation:"render",params:{
+    checkpoint:CKPT, lora:LORA, sampler:"euler", cfg:1.0, shift:"12/3",
+    steps:parseInt($("steps").value), spark:"on", size:$("size").value,
+    frames:parseInt($("frames").value), seed:parseInt($("seed").value),
+    audio:$("audio").value, vram:"8gb", prompt:$("prompt").value}};
+  const r=await fetch("/api/tasks",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const d=await r.json();
+  if(!d.ok){ $("status").textContent="提交被拒: "+d.error; $("go").disabled=false; return; }
+  $("status").textContent="已排队: "+d.attempt_id;
+  tick(d.attempt_id);
+};
+</script></body></html>"""
+
 class Handler(BaseHTTPRequestHandler):
     scheduler: Scheduler
 
@@ -952,8 +1011,27 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _send_bytes(self, data: bytes, ctype: str, code: int = 200) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self) -> None:
         p = urlparse(self.path).path
+        if p == "/":
+            return self._send_bytes(INDEX_HTML.encode("utf-8"),
+                                    "text/html; charset=utf-8")
+        if p.startswith("/files/"):
+            from .whitelist import OUTPUTS_DIR
+            name = p[len("/files/"):]
+            target = (OUTPUTS_DIR / name).resolve()
+            root = OUTPUTS_DIR.resolve()
+            if root != target.parent or not target.is_file():
+                return self._send({"ok": False, "error": "not found"}, 404)
+            ctype = "video/mp4" if target.suffix.lower() == ".mp4" else "application/octet-stream"
+            return self._send_bytes(target.read_bytes(), ctype)
         if p == "/health":
             return self._send({"ok": True, "service": "gpu-scheduler",
                                "version": __version__})
