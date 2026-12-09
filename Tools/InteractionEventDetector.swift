@@ -1459,10 +1459,10 @@ func main() {
                 resetP1MachineCounters(&old)
                 // P1-03：pairChanged 同样是数据中断，旧 pair 的连续证据止于此处。
                 // pairKey 相同不代表时间上不连续的两段可以自动拼接：
-                // 代次前进使跨中断的 3 点窗口（approach/separation）失效，
-                // 丢弃时间邻接锚点，避免回头时按"同 pair 连续"处理或误判为重复帧。
+                // 代次前进使跨中断的 3 点窗口（approach/separation）失效。
+                // lastAccepted 保留（不清空）：它携带旧片段 generation，
+                // 既能让新片段首点跳过重复帧/timeGap 判定，又能继续拦截倒序点。
                 old.generation += 1
-                old.lastAccepted = nil
                 pairStates[prev.pairKey] = old
             }
         }
@@ -1472,17 +1472,23 @@ func main() {
         // 同 pair 内的时间异常判定（优先级：倒序 → 重复 → timeGap → 连续）
         if let last = s.lastAccepted {
             let delta = row.actualTime - last.actualTime
+            // 倒序/相等：任何情况下都拒绝，pairChanged 之后也不放宽（P1-03 补充）
             if delta <= 0 {
                 counters.outOfOrderDropped += 1
                 previousRow = row
                 continue
             }
-            if delta < 0.125 {
+            // 重复帧与 timeGap 只对"同一连续片段"成立。
+            // pairChanged 已使 generation 前进，此时 lastAccepted 仍属旧片段：
+            // 新片段首点即使 delta < 0.125 也应接受（不是重复帧），也不触发 timeGap。
+            // lastAccepted 因此必须保留，否则新片段的倒序点会被静默接受。
+            let sameSegment = (last.generation == s.generation)
+            if sameSegment, delta < 0.125 {
                 counters.duplicatesDropped += 1
                 previousRow = row
                 continue
             }
-            if delta > 0.375 {
+            if sameSegment, delta > 0.375 {
                 let n = closeActive(&s, reason: .timeGap, endIndexOverride: nil)
                 counters.timeGapClosedEvents += n
                 counters.eventsTotal += n

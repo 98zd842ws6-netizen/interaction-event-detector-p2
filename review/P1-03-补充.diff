@@ -1,0 +1,107 @@
+diff --git a/Tools/InteractionEventDetector.swift b/Tools/InteractionEventDetector.swift
+index ad24985..d08639e 100644
+--- a/Tools/InteractionEventDetector.swift
++++ b/Tools/InteractionEventDetector.swift
+@@ -1459,10 +1459,10 @@ func main() {
+                 resetP1MachineCounters(&old)
+                 // P1-03：pairChanged 同样是数据中断，旧 pair 的连续证据止于此处。
+                 // pairKey 相同不代表时间上不连续的两段可以自动拼接：
+-                // 代次前进使跨中断的 3 点窗口（approach/separation）失效，
+-                // 丢弃时间邻接锚点，避免回头时按"同 pair 连续"处理或误判为重复帧。
++                // 代次前进使跨中断的 3 点窗口（approach/separation）失效。
++                // lastAccepted 保留（不清空）：它携带旧片段 generation，
++                // 既能让新片段首点跳过重复帧/timeGap 判定，又能继续拦截倒序点。
+                 old.generation += 1
+-                old.lastAccepted = nil
+                 pairStates[prev.pairKey] = old
+             }
+         }
+@@ -1472,17 +1472,23 @@ func main() {
+         // 同 pair 内的时间异常判定（优先级：倒序 → 重复 → timeGap → 连续）
+         if let last = s.lastAccepted {
+             let delta = row.actualTime - last.actualTime
++            // 倒序/相等：任何情况下都拒绝，pairChanged 之后也不放宽（P1-03 补充）
+             if delta <= 0 {
+                 counters.outOfOrderDropped += 1
+                 previousRow = row
+                 continue
+             }
+-            if delta < 0.125 {
++            // 重复帧与 timeGap 只对"同一连续片段"成立。
++            // pairChanged 已使 generation 前进，此时 lastAccepted 仍属旧片段：
++            // 新片段首点即使 delta < 0.125 也应接受（不是重复帧），也不触发 timeGap。
++            // lastAccepted 因此必须保留，否则新片段的倒序点会被静默接受。
++            let sameSegment = (last.generation == s.generation)
++            if sameSegment, delta < 0.125 {
+                 counters.duplicatesDropped += 1
+                 previousRow = row
+                 continue
+             }
+-            if delta > 0.375 {
++            if sameSegment, delta > 0.375 {
+                 let n = closeActive(&s, reason: .timeGap, endIndexOverride: nil)
+                 counters.timeGapClosedEvents += n
+                 counters.eventsTotal += n
+diff --git a/review/ia_p2_suite.py b/review/ia_p2_suite.py
+index fbc6c08..714aaca 100644
+--- a/review/ia_p2_suite.py
++++ b/review/ia_p2_suite.py
+@@ -46,9 +46,10 @@ Cq=lambda t,pair="1-2": pt(t,0.08,0.2,pair)
+ H=lambda t,pair="1-2": pt(t,0.12,0.8,pair)
+ F=lambda t,d=0.30,pair="1-2": pt(t,d,0.8,pair)
+ # P1-03 专用：normDistance 可变的点（approach/separation 判定用的是 normDistance，不是 minBodyJointNorm）
+-def ap(t,dist,pair="1-2"):
++def ap(t,dist,pair="1-2",act=None):
+     a,b=pair.split("-")
+-    return [f"{t:.3f}",f"{t:.3f}",pair,"ok",a,b,f"{dist:.4f}","0.5000","leftWrist|rightHip",
++    at=t if act is None else act
++    return [f"{t:.3f}",f"{at:.3f}",pair,"ok",a,b,f"{dist:.4f}","0.5000","leftWrist|rightHip",
+             "0.8000","0.8000","false"]
+ 
+ def contact(rows): return [r for r in rows if r["eventType"] in
+@@ -112,6 +113,13 @@ CASES["P103D"]=([ap(0.000,2.00),ap(0.200,1.70),ap(0.400,1.40),ap(0.600,1.10),
+ # P103E：新旧片段都会成事件，但起点必须落在新片段（0.550），不得回溯到 0.000
+ CASES["P103E"]=([ap(0.000,2.00),ap(0.200,1.70),ap(0.350,2.00,"1-3"),
+                  ap(0.550,1.60),ap(0.750,1.30),ap(0.950,1.00)], ("1-2","1-3"),1.0)
++# P103F：pairChanged 后新片段首点 actualTime 正向、但 delta=0.10 < 0.125 -> 必须接受（不是重复帧），并参与新片段事件
++CASES["P103F"]=([ap(0.000,2.00),ap(0.200,1.70),ap(0.250,2.00,"1-3"),
++                 ap(0.300,1.60),ap(0.500,1.30),ap(0.700,1.00)], ("1-2","1-3"),1.0)
++# P103G：pairChanged 后新片段首点 actualTime 倒序（0.250 <= 0.300），requestedTime 递增也不能接受
++# 段1 内部 Δ=0.30 < 0.375，不触发 timeGap，确保只测 pairChanged 之后的倒序保护
++CASES["P103G"]=([ap(0.000,2.00),ap(0.300,1.70),ap(0.450,2.00,"1-3"),
++                 ap(0.500,1.40,act=0.250)], ("1-2","1-3"),1.0)
+ 
+ for k,(rows,pairs,cov) in CASES.items(): build(k,rows,pairs,cov)
+ 
+@@ -276,7 +284,7 @@ for case in CASES:
+             ck(case,"failures 汇总 distance|proximity",
+                s_rows[0]["exitFailures"]=="distance|proximity", s_rows[0]["exitFailures"])
+             ck(case,"reason=distance",s_rows[0]["exitReason"]=="distance", s_rows[0]["exitReason"])
+-    elif case in ("P103A","P103B","P103C","P103D","P103E"):
++    elif case in ("P103A","P103B","P103C","P103D","P103E","P103F","P103G"):
+         a=[x for x in p1rows(rows) if x["eventType"]=="approach"]
+         sp=[x for x in p1rows(rows) if x["eventType"]=="separation"]
+         rng=lambda xs: str([(x["pairKey"],x["startActualTime"],x["endActualTime"],x["frames"]) for x in xs])
+@@ -310,6 +318,22 @@ for case in CASES:
+             ck(case,"起点来自新片段 0.550",bool(a) and near(a[0]["startActualTime"],0.550),rng(a))
+             ck(case,"终点 0.950 / frames=3",
+                bool(a) and near(a[0]["endActualTime"],0.950) and a[0]["frames"]=="3",rng(a))
++        elif case=="P103F":
++            # 新片段首点 delta=0.10 < 0.125：必须作为新片段首点接受，不得按重复帧丢弃
++            ck(case,"新片段首点被接受",'rowsAccepted=6' in r.stdout and 'duplicatesDropped=0' in r.stdout,
++               r.stdout.split("\n")[2][:70])
++            ck(case,"无倒序丢弃",'outOfOrderDropped=0' in r.stdout,r.stdout.split("\n")[2][:70])
++            ck(case,"首点参与新片段事件",
++               len(a)==1 and a[0]["pairKey"]=="1-2" and near(a[0]["startActualTime"],0.300),rng(a))
++            ck(case,"事件区间 0.300~0.700 frames=3",
++               bool(a) and near(a[0]["endActualTime"],0.700) and a[0]["frames"]=="3",rng(a))
++        elif case=="P103G":
++            # 倒序点：actualTime 0.250 <= 旧片段最后一点 0.300，必须拒绝
++            ck(case,"倒序点被拒绝",'outOfOrderDropped=1' in r.stdout,r.stdout.split("\n")[2][:70])
++            ck(case,"未被当作重复帧",'duplicatesDropped=0' in r.stdout,r.stdout.split("\n")[2][:70])
++            ck(case,"只接受 3 点",'rowsAccepted=3' in r.stdout,r.stdout.split("\n")[2][:70])
++            ck(case,"无 timeGap 干扰",'breakpoints=0' in r.stdout,r.stdout.split("\n")[2][:70])
++            ck(case,"未产出事件",'eventsTotal=0' in r.stdout,r.stdout.split("\n")[3][:60])
+ 
+ for l in lines: print(l)
+ print(f"\nTOTAL={len(lines)} FAILS={len(fails)}")
