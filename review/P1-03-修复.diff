@@ -1,0 +1,97 @@
+diff --git a/Tools/InteractionEventDetector.swift b/Tools/InteractionEventDetector.swift
+index e0641c0..ad24985 100644
+--- a/Tools/InteractionEventDetector.swift
++++ b/Tools/InteractionEventDetector.swift
+@@ -1457,6 +1457,12 @@ func main() {
+                                           windows: windows,
+                                           allocateP2Id: nextP2Id, emit: emitContact)
+                 resetP1MachineCounters(&old)
++                // P1-03：pairChanged 同样是数据中断，旧 pair 的连续证据止于此处。
++                // pairKey 相同不代表时间上不连续的两段可以自动拼接：
++                // 代次前进使跨中断的 3 点窗口（approach/separation）失效，
++                // 丢弃时间邻接锚点，避免回头时按"同 pair 连续"处理或误判为重复帧。
++                old.generation += 1
++                old.lastAccepted = nil
+                 pairStates[prev.pairKey] = old
+             }
+         }
+diff --git a/review/ia_p2_suite.py b/review/ia_p2_suite.py
+index f16abb8..fbc6c08 100644
+--- a/review/ia_p2_suite.py
++++ b/review/ia_p2_suite.py
+@@ -45,6 +45,11 @@ E=lambda t,q=0.8,pair="1-2",act=None: pt(t,0.05,q,pair,"true",act)
+ Cq=lambda t,pair="1-2": pt(t,0.08,0.2,pair)
+ H=lambda t,pair="1-2": pt(t,0.12,0.8,pair)
+ F=lambda t,d=0.30,pair="1-2": pt(t,d,0.8,pair)
++# P1-03 专用：normDistance 可变的点（approach/separation 判定用的是 normDistance，不是 minBodyJointNorm）
++def ap(t,dist,pair="1-2"):
++    a,b=pair.split("-")
++    return [f"{t:.3f}",f"{t:.3f}",pair,"ok",a,b,f"{dist:.4f}","0.5000","leftWrist|rightHip",
++            "0.8000","0.8000","false"]
+ 
+ def contact(rows): return [r for r in rows if r["eventType"] in
+     ("possible_contact","sustained_proximity_candidate","proximity_candidate_ended")]
+@@ -92,6 +97,22 @@ CASES["S31"]=(E5()+[F(1.13),F(1.26),F(1.56)], ("1-2",),1.0)           # 跨度 0
+ CASES["S32"]=(E5()+[pt(1.13,0.30,0.8,"1-2","true"), pt(1.26,0.10,0.8,"1-2","false")], ("1-2",),1.0)
+ CASES["S33"]=(E5()+[pt(1.13,0.10,0.8,"1-2","false"), pt(1.26,0.30,0.8,"1-2","true")], ("1-2",),1.0)
+ 
++# ---- P1-03：pairChanged 跨片段拼接（1-2 -> 1-3 -> 1-2）----
++# P103A：两段各 2 点，各自单独都凑不满 3 点窗口；回来时距该 pair 最后一点 0.35s（<0.375 不触发 timeGap）
++CASES["P103A"]=([ap(0.000,2.00),ap(0.200,1.70),ap(0.350,2.00,"1-3"),
++                 ap(0.550,1.40),ap(0.750,1.10)], ("1-2","1-3"),1.0)
++# P103B：同一 pair 连续 4 点，不得被误重置
++CASES["P103B"]=([ap(0.000,2.00),ap(0.200,1.70),ap(0.400,1.40),ap(0.600,1.10)], ("1-2",),1.0)
++# P103C：切换后新 pair 用自己 3 点独立成事件，不继承旧 pair
++CASES["P103C"]=([ap(0.000,2.00),ap(0.200,1.70),
++                 ap(0.350,2.00,"1-3"),ap(0.550,1.70,"1-3"),ap(0.750,1.40,"1-3")], ("1-2","1-3"),1.0)
++# P103D：旧 pair 已激活的事件必须以 pairChanged 合法关闭且区间不被修复改动
++CASES["P103D"]=([ap(0.000,2.00),ap(0.200,1.70),ap(0.400,1.40),ap(0.600,1.10),
++                 ap(0.800,2.00,"1-3")], ("1-2","1-3"),1.0)
++# P103E：新旧片段都会成事件，但起点必须落在新片段（0.550），不得回溯到 0.000
++CASES["P103E"]=([ap(0.000,2.00),ap(0.200,1.70),ap(0.350,2.00,"1-3"),
++                 ap(0.550,1.60),ap(0.750,1.30),ap(0.950,1.00)], ("1-2","1-3"),1.0)
++
+ for k,(rows,pairs,cov) in CASES.items(): build(k,rows,pairs,cov)
+ 
+ # S26 输出目录预清理：保证读到的 events_p2.csv 只可能由本次运行产生，排除上一次运行/其他用例的残留
+@@ -255,6 +276,40 @@ for case in CASES:
+             ck(case,"failures 汇总 distance|proximity",
+                s_rows[0]["exitFailures"]=="distance|proximity", s_rows[0]["exitFailures"])
+             ck(case,"reason=distance",s_rows[0]["exitReason"]=="distance", s_rows[0]["exitReason"])
++    elif case in ("P103A","P103B","P103C","P103D","P103E"):
++        a=[x for x in p1rows(rows) if x["eventType"]=="approach"]
++        sp=[x for x in p1rows(rows) if x["eventType"]=="separation"]
++        rng=lambda xs: str([(x["pairKey"],x["startActualTime"],x["endActualTime"],x["frames"]) for x in xs])
++        if case=="P103A":
++            # 核心：两段各 2 点，任一段单独都不足 3 点；跨 1-3 中断不得拼出 approach
++            ck(case,"不跨中断拼 approach",len(a)==0,rng(a))
++            ck(case,"不跨中断拼 separation",len(sp)==0,rng(sp))
++            ck(case,"无任何 P1 事件","eventsTotal=0" in r.stdout,r.stdout.split("\n")[3][:60])
++            ck(case,"5 点全部被接受（未靠丢点规避）","rowsAccepted=5" in r.stdout,r.stdout.split("\n")[2][:60])
++            ck(case,"pairChanged 计数未虚增","pairChangedClosedEvents=0" in r.stdout,r.stdout.split("\n")[3][:60])
++        elif case=="P103B":
++            ck(case,"同 pair 连续仍成事件",len(a)==1 and a[0]["pairKey"]=="1-2",rng(a))
++            ck(case,"起点 0.000 终点 0.600",
++               bool(a) and near(a[0]["startActualTime"],0.000) and near(a[0]["endActualTime"],0.600),rng(a))
++            ck(case,"frames=4",bool(a) and a[0]["frames"]=="4",rng(a))
++        elif case=="P103C":
++            b=[x for x in a if x["pairKey"]=="1-3"]
++            ck(case,"新 pair 自行成事件",len(b)==1,rng(a))
++            ck(case,"新区间 0.350~0.750",
++               bool(b) and near(b[0]["startActualTime"],0.350) and near(b[0]["endActualTime"],0.750),rng(b))
++            ck(case,"frames=3",bool(b) and b[0]["frames"]=="3",rng(b))
++            ck(case,"旧 pair 无事件",len([x for x in a if x["pairKey"]=="1-2"])==0,rng(a))
++        elif case=="P103D":
++            ck(case,"旧 pair 事件保留",len(a)==1 and a[0]["pairKey"]=="1-2",rng(a))
++            ck(case,"按 pairChanged 关闭",bool(a) and a[0]["closeReason"]=="pairChanged",rng(a))
++            ck(case,"区间 0.000~0.600",
++               bool(a) and near(a[0]["startActualTime"],0.000) and near(a[0]["endActualTime"],0.600),rng(a))
++            ck(case,"pairChangedClosedEvents=1","pairChangedClosedEvents=1" in r.stdout,r.stdout.split("\n")[3][:60])
++        elif case=="P103E":
++            ck(case,"新片段自成事件",len(a)==1 and a[0]["pairKey"]=="1-2",rng(a))
++            ck(case,"起点来自新片段 0.550",bool(a) and near(a[0]["startActualTime"],0.550),rng(a))
++            ck(case,"终点 0.950 / frames=3",
++               bool(a) and near(a[0]["endActualTime"],0.950) and a[0]["frames"]=="3",rng(a))
+ 
+ for l in lines: print(l)
+ print(f"\nTOTAL={len(lines)} FAILS={len(fails)}")

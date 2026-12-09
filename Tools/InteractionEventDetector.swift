@@ -1457,6 +1457,12 @@ func main() {
                                           windows: windows,
                                           allocateP2Id: nextP2Id, emit: emitContact)
                 resetP1MachineCounters(&old)
+                // P1-03：pairChanged 同样是数据中断，旧 pair 的连续证据止于此处。
+                // pairKey 相同不代表时间上不连续的两段可以自动拼接：
+                // 代次前进使跨中断的 3 点窗口（approach/separation）失效，
+                // 丢弃时间邻接锚点，避免回头时按"同 pair 连续"处理或误判为重复帧。
+                old.generation += 1
+                old.lastAccepted = nil
                 pairStates[prev.pairKey] = old
             }
         }
