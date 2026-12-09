@@ -153,3 +153,36 @@ E1 落盘 → 关 G 的 Job 源句柄（及 proc/pipe 源）→ 关 S 的副本 
 ### 8.5 未实现 / 未实测（沿用）
 
 E1 字段落库、C4 的 `not_applicable` 分支、空 Job 上 Terminate 返回 TRUE 的行为、两条自然退出路径、顺序断言——全部仅设计。
+---
+
+## 九、本轮（T-R3-21 对齐异常终止路径）改动
+
+### 9.1 §14 T-R3-21 重写
+
+原行只写"dup 失败 ⇒ Guardian 终止并写 `cleanup_complete`"，没有约束终止返回值、C1–C4、路径标识与槽释放顺序。现改为逐条断言：
+
+1. `TerminateJobObject` 返回 **TRUE**；
+2. C1–C4 全部满足（C1 `ActiveProcesses==0`、C2 PID 列表为空、C3 逐项 `gone/pid_reused` 且 `unknown==0`、C4 子进程 signaled 且退出码≠259）；
+3. Guardian 写 **`path="terminated"`** 的 E1；
+4. **E1 落盘前不得 `slot_released`**（事件顺序断言）；
+5. 任务 `failed(handoff_failed)`，账本有 `handoff_failed` 与 `handoff_ok=false`；
+6. 反向注入 `TerminateJobObject=FALSE` ⇒ 不得写 E1，必须 `cleanup_failed`，**句柄与槽全部保留**（`slot_held=true`）。
+
+注入点覆盖三处 dup：Job 副本、子进程句柄、管道读端（而不是只测一处）。
+
+### 9.2 §12 F-25 同步
+
+补两点与 T-R3-21 对齐：E1 必须是 `path="terminated"`；**任一条件不满足 ⇒ `cleanup_failed`，保留句柄与槽**（原行只说"未取得 E1 前不放槽"，没有明确失败归类）。
+
+### 9.3 一致性核对
+
+| 对照项 | §8.3.3 | T-R3-21 | F-25 | 结论 |
+| --- | --- | --- | --- | --- |
+| 交接失败属于异常终止路径 | 标题中已列 | 是 | 是 | 一致 |
+| Terminate 必须 TRUE | `ret == TRUE` 才写 E1 | 是 | 是 | 一致 |
+| C1–C4 必须全真 | 是 | 是 | 是 | 一致 |
+| E1 带 `path="terminated"` | 是 | 是 | 是 | 一致 |
+| E1 前不放槽 | §8.3.4 顺序 | 是 | 是 | 一致 |
+| 失败归类 `cleanup_failed` 且保留 | 是 | 是（反向断言） | 是 | 一致 |
+
+未实现 / 未实测：本条测试仍只是设计；三处 dup 注入与事件顺序断言要等实现后才能跑。

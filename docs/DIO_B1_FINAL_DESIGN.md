@@ -1009,7 +1009,7 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | F-22 | Guardian 不在/不响应 `spawn`（未建 Job 或未写 `spawn_intent`） | 不写 `spawn_intent`、不创建进程；任务 `failed(spawn_unreachable)`；账本无 `job_created` 时可直接判 NORMAL（W1） |
 | F-23 | `spawn_intent` 未在 `CreateProcessW` 之前 fsync 成功 | 本次创建失败（不得先创建后记账）；该顺序是 W2/W3 判定的唯一依据 |
 | F-24 | 创建后核验（PID/creation_time/`IsProcessInJob`/`ActiveProcesses`）任一项失败 | 确认式终止 + 任务 `failed`；**不得进入 RUNNING**；不得重试为挂起/Popen 路径 |
-| F-25 | **句柄交接失败**（进程句柄/管道读端/Job 副本任一 dup 失败） | 走异常终止路径：G 调 Terminate 且返回 TRUE、C1–C4 全真后才写 E1；调度器任务 `failed(handoff_failed)`；无子进程残留；未取得 E1 前不放槽 |
+| F-25 | **句柄交接失败**（进程句柄/管道读端/Job 副本任一 dup 失败） | 走异常终止路径（§8.3.3）：`TerminateJobObject` 返回 TRUE **且** C1–C4 全真后才写 `path="terminated"` 的 E1；**E1 落盘前不释放 GPU 槽**；任务 `failed(handoff_failed)`；**任一条件不满足 ⇒ `cleanup_failed`，保留句柄与槽**；无子进程残留 |
 | F-26 | `membership_at_creation_ok == unknown`（Guardian 与调度器两侧无法确证） | 任务 `failed(membership_unknown)`，不得进入 RUNNING |
 | F-27 | 任何进程尝试把句柄"推"进另一进程（push 式 dup） | 协议层拒绝；只允许拉取式（目标持有者自己 `DuplicateHandle`） |
 | F-28 | 交接部分成功（job 成功、proc/pipe 失败） | S 关闭已成功副本、不写 ack；G 终止 + E1；任务 `failed(handoff_partial)` |
@@ -1102,7 +1102,7 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | T-R3-18 | **R3/JobList 失败** | Guardian 侧属性失败 ⇒ `unsupported`、拒绝 GPU 任务、无进程、句柄全关 |
 | T-R3-19 | **R3/HandleList 失败** | 同上 + `pw`/`nul` 无泄漏 |
 | T-R3-20 | **R3/创建失败** | `CreateProcessW` FALSE ⇒ 无残留、句柄全释放、`failed`、Guardian 写 E1（`path="terminated"`, C4=`not_applicable`） |
-| T-R3-21 | **R3/交接失败** | dup 任一失败 ⇒ Guardian 终止并写 `cleanup_complete`；任务 `failed(handoff_failed)`；账本 `handoff_failed` |
+| T-R3-21 | **R3/交接失败 → 异常终止路径** | 分别注入 Job 副本、子进程句柄、管道读端三处 dup 失败，逐一断言：① `TerminateJobObject` 返回 **TRUE**；② C1–C4 全部满足（C1 `ActiveProcesses==0`、C2 PID 列表为空、C3 逐项 `gone/pid_reused` 且 `unknown==0`、C4 子进程 signaled 且退出码≠259）；③ Guardian 写入 **`path="terminated"`** 的 E1；④ **E1 落盘前不得 `slot_released`**（事件顺序断言）；⑤ 任务 `failed(handoff_failed)`、账本有 `handoff_failed` 与 `handoff_ok=false`。**反向断言**：注入 `TerminateJobObject=FALSE` ⇒ 不得写 E1，必须 `cleanup_failed`，句柄与 GPU 槽全部保留（`slot_held=true`） |
 | T-R3-22 | **R3/H1** dup 前 S 崩 | G 持源句柄；S 重启 `interrupted(handoff_not_started)`；无孤儿 |
 | T-R3-23 | **R3/H2** dup 调用中 S 崩 | S 进程内无残留句柄（计数归零）；G 清理产 E1 |
 | T-R3-24 | **R3/H3** dup 成功、登记前 S 崩 | 不存在"S 持有但值未登记"的句柄；G E1 |
