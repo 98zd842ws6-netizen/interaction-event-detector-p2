@@ -150,7 +150,7 @@ def _read_frame(h_pipe, timeout_s=5.0):
     while len(buf) < 4 and time.time() < deadline:
         avail = wintypes.DWORD(0)
         if not k32.PeekNamedPipe(h_pipe, None, 0, None, ctypes.byref(avail), None):
-            return None
+            return False
         if avail.value == 0:
             time.sleep(0.02)
             continue
@@ -158,7 +158,7 @@ def _read_frame(h_pipe, timeout_s=5.0):
         chunk = ctypes.create_string_buffer(n)
         got = wintypes.DWORD(0)
         if not k32.ReadFile(h_pipe, chunk, n, ctypes.byref(got), None) or not got.value:
-            return None
+            return False
         buf += chunk.raw[:got.value]
     if len(buf) < 4:
         return None
@@ -176,7 +176,7 @@ def _read_frame(h_pipe, timeout_s=5.0):
         chunk = ctypes.create_string_buffer(n)
         got = wintypes.DWORD(0)
         if not k32.ReadFile(h_pipe, chunk, n, ctypes.byref(got), None) or not got.value:
-            return None
+            return False
         data += chunk.raw[:got.value]
     try:
         return json.loads(data.decode("utf-8"))
@@ -204,13 +204,16 @@ class Guardian:
         self.stop = False
 
     # -- cleanup -------------------------------------------------------
-    def cleanup_job(self, attempt_id):
+    def cleanup_job(self, attempt_id, path="terminated"):
         job = self.jobs.get(attempt_id)
         if not job:
             return None
         h_job = job["h_job"]
         t0 = time.time()
-        terminate_ok = bool(k32.TerminateJobObject(h_job, 1))
+        ok_a0, active0 = _active(h_job)
+        terminate_ok = None
+        if active0 > 0:
+            terminate_ok = bool(k32.TerminateJobObject(h_job, 1))
         ok_a, active = _active(h_job)
         ok_p, pids = _pids(h_job)
         items = []
@@ -220,9 +223,10 @@ class Guardian:
         ok_a, active = _active(h_job)
         ok_p, pids = _pids(h_job)
         elapsed = time.time() - t0
-        confirmed = bool(terminate_ok and ok_a and active == 0 and ok_p and not pids)
+        terminate_gate = True if terminate_ok is None else terminate_ok
+        confirmed = bool(terminate_gate and ok_a and active == 0 and ok_p and not pids)
         kind = "cleanup_complete" if confirmed else "cleanup_failed"
-        self.ledger.append(kind, attempt_id, path="terminated",
+        self.ledger.append(kind, attempt_id, path=path,
                            evidence="guardian_observed",
                            terminate_ok=terminate_ok,
                            active_after=active, pid_list_len=len(pids),
@@ -277,7 +281,7 @@ class Guardian:
                     "scheduler_alive": self._scheduler_alive()}
         if cmd == "release":
             attempt_id = str(req.get("attempt_id"))
-            res = self.cleanup_job(attempt_id)
+            res = self.cleanup_job(attempt_id, path=str(req.get("path") or "terminated"))
             return {"ok": bool(res), "result": res}
         if cmd == "shutdown":
             if self.jobs:
@@ -315,8 +319,14 @@ class Guardian:
                     self.cleanup_all()
                     break
                 req = _read_frame(pipe, timeout_s=0.3)
+                if req is False:
+                    # client disconnected (scheduler exited or was killed)
+                    self.ledger.append("client_disconnected", "",
+                                       guardian_pid=os.getpid(),
+                                       jobs=list(self.jobs))
+                    self.cleanup_all()
+                    break
                 if req is None:
-                    # no frame within the slice; keep watching the scheduler
                     if time.time() - last_check > 0.25:
                         last_check = time.time()
                     continue

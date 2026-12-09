@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import json
 import struct
+import threading
 import time
 from ctypes import wintypes
 
@@ -49,6 +50,7 @@ class GuardianClient:
         self.timeout = timeout
         self.h = None
         self.seq = 0
+        self._lock = threading.RLock()
 
     # -- transport -----------------------------------------------------
     def connect(self) -> bool:
@@ -118,6 +120,10 @@ class GuardianClient:
         return json.loads(data.decode("utf-8"))
 
     def call(self, cmd: str, **args):
+        with self._lock:
+            return self._call_locked(cmd, args)
+
+    def _call_locked(self, cmd, args):
         if not self.connect():
             raise GuardianUnavailable("guardian pipe unavailable")
         self.seq += 1
@@ -140,8 +146,8 @@ class GuardianClient:
                          job_handle=int(job_handle), child_pid=int(child_pid),
                          creation_time=creation_time)
 
-    def release(self, attempt_id: str) -> dict:
-        return self.call("release", attempt_id=attempt_id)
+    def release(self, attempt_id: str, path: str = "terminated") -> dict:
+        return self.call("release", attempt_id=attempt_id, path=path)
 
     def status(self) -> dict:
         return self.call("status")

@@ -41,7 +41,9 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .db import Store, params_to_json
+from .custody import GuardianClient, GuardianUnavailable
 from .jobobject import CustodyError, JobProcess, TerminationReport
+from .ledger import Ledger
 from .logutil import SinglePipeLog, tail_of_file
 from .models import (TaskRecord, TaskRequest, TaskState, TERMINAL_STATES, new_id)
 from .timeouts import compute_timeout
@@ -101,13 +103,17 @@ class Scheduler:
                                             name="sched-dispatch", daemon=True)
         self._watchdog = threading.Thread(target=self._watch_loop,
                                           name="sched-watchdog", daemon=True)
+        self._guardian: Optional[GuardianClient] = None
+        self._guardian_tried = False
+        self.ledger = Ledger(os.environ.get("TELA_CUSTODY_LEDGER"))
         active_before = self.store.by_state([TaskState.STARTING, TaskState.RUNNING,
                                              TaskState.TERMINATING])
-        self._recovery_blocked = bool(active_before)
+        missing = [r.attempt_id for r in active_before
+                   if not self._ledger_evidence(r.attempt_id)]
+        self._recovery_blocked = bool(missing)
         self._blocked_reason = (
-            "scheduler restarted with an unresolved attempt; no trustworthy exit "
-            "evidence (Phase 1 single-process custody). Manual reset required."
-            if active_before else "")
+            "scheduler restarted with an unresolved attempt and no guardian-verified "
+            "exit evidence: " + ", ".join(missing[:5]) if missing else "")
         self._recovery = self.store.recover()
         # Re-queue only QUEUED records; STARTING/RUNNING were marked INTERRUPTED.
         for rec in self.store.by_state([TaskState.QUEUED]):
@@ -122,9 +128,49 @@ class Scheduler:
             except Exception:
                 pass
 
+    def _ledger_evidence(self, attempt_id: str):
+        try:
+            if not self.ledger.verify():
+                return None
+            return self.ledger.cleanup_complete(attempt_id)
+        except Exception:
+            return None
+
+    def guardian(self) -> Optional[GuardianClient]:
+        if self._guardian is not None:
+            return self._guardian
+        if self._guardian_tried:
+            return None
+        self._guardian_tried = True
+        client = GuardianClient(timeout=5.0)
+        if not client.connect():
+            import subprocess as _sp
+            try:
+                _sp.Popen([sys.executable, "-m", "scheduler.guardian"],
+                          cwd=str(PROJECT_ROOT / "ui"), env=os.environ.copy(),
+                          stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                          creationflags=0x08000000)
+            except Exception:
+                return None
+            for _ in range(50):
+                if client.connect():
+                    break
+                time.sleep(0.1)
+        if not client.connect():
+            return None
+        try:
+            hello = client.hello(os.getpid())
+        except GuardianUnavailable:
+            return None
+        if not hello.get("ok"):
+            return None
+        self._guardian = client
+        return client
+
     # ---- public API ------------------------------------------------------
 
     def start(self) -> None:
+        self.guardian()
         self._dispatcher.start()
         self._watchdog.start()
 
@@ -152,6 +198,14 @@ class Scheduler:
                                      returncode=-1)
                 self.store.event(att.attempt_id, att.job_id,
                                  "shutdown_unconfirmed", rep.summary())
+        g = self._guardian
+        if g is not None:
+            try:
+                g.call("shutdown")
+            except Exception:
+                pass
+            g.close()
+            self._guardian = None
         self.store.close()
 
     def submit(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -167,15 +221,15 @@ class Scheduler:
         except Exception as exc:
             return self._err(f"invalid request: {exc}")
 
+        if self._recovery_blocked and req.operation in ("render", "serve_start"):
+            return self._err("recovery blocked: " + self._blocked_reason)
+
         try:
             built = validate_and_build(req)
         except ValidationError as exc:
             return self._err(f"validation failed: {exc}")
         except Exception as exc:
             return self._err(f"validation error: {exc}")
-
-        if self._recovery_blocked and req.operation in ("render", "serve_start"):
-            return self._err("recovery blocked: " + self._blocked_reason)
 
         # R1: reject a channel that cannot actually run, before touching the DB,
         # so no permanent "queued" record can be created for it.
@@ -498,6 +552,16 @@ class Scheduler:
                              "GPU slot stays occupied: tree exit was not confirmed")
             return False
 
+        g = self.guardian()
+        if g is not None:
+            try:
+                gres = g.release(att.attempt_id, path=rep.path)
+                self.store.event(att.attempt_id, att.job_id, "guardian_release",
+                                 json.dumps(gres, ensure_ascii=False)[:300])
+            except GuardianUnavailable as exc:
+                self.store.event(att.attempt_id, att.job_id,
+                                 "guardian_release_failed", str(exc)[:200])
+
         self.store.set_state(att.attempt_id, final_state, error=error,
                              returncode=returncode)
         self.store.event(att.attempt_id, att.job_id, "slot_released", rep.summary())
@@ -648,6 +712,7 @@ class RunningAttempt:
         self.terminating = False
         self.known_set: Dict[int, str] = {}
         self._last_snapshot = 0.0
+        self.witnessed = False
         self.launch_error = ""
         self.traceback_text = ""
 
@@ -776,6 +841,20 @@ class RunningAttempt:
             self.exit_report = rep
             self.launch_error = "joblist membership not verified at creation"
             return False
+
+        g = self.sched.guardian()
+        if g is not None:
+            try:
+                ad = g.adopt(self.attempt_id, int(self.jp.h_job), self.jp.pid,
+                             self.jp.creation_time)
+            except GuardianUnavailable as exc:
+                ad = {"ok": False, "error": str(exc)}
+            if not ad.get("ok"):
+                rep = self.jp.cancel(timeout_s=5.0, known_set=self.known_set)
+                self.exit_report = rep
+                self.launch_error = f"guardian adopt failed: {ad.get('error')}"
+                return False
+            self.witnessed = True
 
         self.log = SinglePipeLog(self.jp.proc, self.log_path)
         self.log.start()
