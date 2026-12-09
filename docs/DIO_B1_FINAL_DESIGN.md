@@ -55,6 +55,17 @@ C师 指出：ACK 只证明 Guardian **在 ACK 那一刻**持有副本，不能�
 - **§5.8**：崩溃窗口改为 **W1–W8**，并给出"C师 列出的六个 ACK 窗口 → A 下对应位置"的映射（ACK 已取消）。
 - **§5.9**：边界测试改为 **T-R3-10..T-R3-21**（含交接失败注入）。
 
+### 0.1e 第六轮裁定（句柄交接原子性）
+
+C师 指出：Guardian 用 `DuplicateHandle` 把句柄**推进** Scheduler 时，目标句柄可能在 Scheduler 进程里已存在、而 Scheduler 还不知道它的值；Guardian 此时崩溃，Scheduler 就持有一个"未知句柄"，Job 仍被打开、`KILL_ON_JOB_CLOSE` 不一定触发，且无法枚举/关闭。
+
+本轮处理：
+
+- **§5.1.2 改为拉取式交接**：Guardian 只发源句柄值（`handoff_ready`），由 **Scheduler 自己** `DuplicateHandle` 把 Job/进程/管道读端复制进自身进程；值由 S 自己得到，**结构性消灭"未知句柄"**。
+- **§5.7 新增 H1–H6 交接不变式**：目标句柄由持有者自己创建；Guardian 交接期间不关源句柄；S 只认自己 dup 并验证过的句柄；账本不替代所有权证明。
+- **§5.8 新增 H1–H8 交接窗口**，逐项对应 C师 列的 7 个窗口（含"部分成功"与"双方同崩"）。
+- **§5.9 新增 T-R3-22..T-R3-30**：含"未知句柄不变量"与"账本不能替代所有权"两项专门测试。
+
 ### 0.2 D1–D6 总览
 
 | 编号 | C师 修订要求 | 本文落点 | 对上一版设计的实质改变 |
@@ -151,7 +162,7 @@ C师 指出：ACK 只证明 Guardian **在 ACK 那一刻**持有副本，不能�
 4. 槽释放的必要条件是"整棵 Job 进程树已退出"被**观测到**（且写入证据），而不是"调用了终止函数"。
 5. `RECOVERY_BLOCKED` 期间不启动任何 GPU 任务；不得用数据库记录、旧 PID 或旧日志替代退出证据。
 
-**R3 的三条所有权不变式（§5.7 展开，方案 A）**：O1′ 创建瞬间的持有者就是创建者（Guardian 在同一段连续调用内完成建 Job 与建进程，不依赖 ACK）；O2 创建成功后 Scheduler 与 Guardian 同时持有 Job 句柄，任一方存活 Job 即存活；O3 句柄只在 `guardian_observed` E1 落盘后才全部关闭。三者分别对应"创建原子性 / 所有权连续性 / 退出可证明性"，不得互相替代。
+**R3 的所有权不变式（§5.7 展开，方案 A + 拉取式交接）**：H1 目标句柄只由将持有它的进程自己创建；H2 Guardian 从创建到 E1 全程持 Job 句柄、交接期间不关源句柄；H3 Scheduler 只认自己 dup 并验证过的句柄，未 ack 不得 RUNNING；H4 不存在"持有者不知道值"的句柄；H5 部分交接失败由 Scheduler 关已成功副本、Guardian 终止并确认；H6 账本只是里程碑，不替代所有权证明。它们分别对应"创建原子性 / 所有权连续性 / 退出可证明性"，不得互相替代。
 
 ### 3.2 生产路径唯一性
 
@@ -277,159 +288,200 @@ class MIB_TCP6ROW_OWNER_PID(Structure)                  # v6 监听记录
 
 ## 5. JobList + HandleList 创建流程（D2 / D3 落实）
 
-### 5.1 创建权归属：A（Guardian 创建）vs B（Scheduler 创建）
+### 5.1 创建权与句柄交接（方案 A + 拉取式交接，C师 第六轮裁定）
 
-C师 第五轮指出：ACK 只证明 Guardian **在 ACK 那一刻**持有副本，不能证明 `CreateProcessW` 真正执行时它仍存活并持有——检查与创建之间存在无法消除的竞态。因此这一节先比较两种归属，再决定。
+**创建权**：Guardian 建 Job、Guardian 亲自 `CreateProcessW`（创建者即持有者，结构上无 ACK 竞态；见 §5.1.1 的 A/B 对比）。
 
-| 维度 | **方案 A：Guardian 创建** | **方案 B：Scheduler 创建（现设计）** |
+**交接权**：句柄**只能由将要持有它的进程自己复制**（拉取式 `DuplicateHandle`）。Guardian 绝不调用 `DuplicateHandle` 把句柄"推"进 Scheduler——那正是本轮要补的洞：push 成功时 Scheduler 进程里已存在一个句柄，但它的值只有 Guardian 知道；Guardian 若在"值送达"之前崩溃，Scheduler 就持有一个**自己不知道的句柄**，Job 仍被打开，`KILL_ON_JOB_CLOSE` 不一定触发，而任何一方都无法枚举/关闭它。
+
+#### 5.1.1 创建权：A vs B（沿用第五轮结论）
+
+| 维度 | A：Guardian 创建（采用） | B：Scheduler 创建（弃用） |
 | --- | --- | --- |
-| 创建瞬间的 Job 持有者 | **Guardian 自己**：`CreateJobObjectW` 与 `CreateProcessW` 在同一个进程、同一段连续调用里完成，中间不释放句柄 | Scheduler 持原句柄；Guardian 的副本靠 ACK 承诺——ACK 与创建之间仍可能崩 |
-| Guardian 崩溃 | 创建前崩：无子进程（job 空，句柄随进程消失 → KILL 空触发）；创建后崩：见 §5.8 的 W5/W6/W7，Scheduler 若已拿到副本则可 readopt 或就地确认 | 创建前崩：ACK 已发但副本已关，Scheduler 仍会创建 ⇒ **O1 不成立**；创建后崩：同 A 的后续路径 |
-| Scheduler 崩溃 | Guardian 是创建者与持有者，直接终止 + 独立确认 + 写 E1 | 同（Guardian 持副本），但"副本是在创建前拿到的"这一点不被保证 |
-| 子进程句柄交接 | Guardian `DuplicateHandle` 给 Scheduler（需要 Scheduler 的 `PROCESS_DUP_HANDLE` 句柄）；失败 ⇒ Guardian 终止 + 写清理证据 | Scheduler 直接持有 `pi.hProcess`，无需交接 |
-| stdout/stderr 管道交接 | **Guardian 创建管道**（写端进 `HANDLE_LIST`、创建后关闭），读端 `DuplicateHandle` 给 Scheduler 包成 `SinglePipeLog` | Scheduler 自己创建，天然持有读端 |
-| PID / creation_time 登记 | Guardian 用 `pi.hProcess` 读，写 `spawn_result`，响应里带给 Scheduler；Scheduler 用收到的进程句柄**再读一次**独立核对 | Scheduler 自己读 |
-| 交接失败清理 | Guardian 终止该 Job（确认式）+ 写 `cleanup_complete`/`cleanup_failed`；Scheduler 标 failed；**不留子进程** | 不适用 |
-| 无法证明的窗口 | 只剩"Guardian 在创建期间自身崩溃"——此时**没有任何进程能观测**，按 §5.8 W4 一律 `BLOCKED`（不猜） | **多一个结构性窗口**：ACK 后 Guardian 死、Scheduler 未察觉即创建 ⇒ 子进程从诞生起就没有第二见证人，且事后无法区分（与 W8 同） |
+| 创建瞬间持有者 | Guardian 自己（同一进程、连续调用） | Scheduler；Guardian 的副本依赖 ACK 承诺 |
+| 竞态 | 结构性消除 | ACK 与创建之间有无法消除的窗口 |
+| 其余（崩溃处置/交接/登记） | 见下文 | 同上但多一个未封闭窗口 |
 
-**决策：采用方案 A。** 理由只有一条是决定性的：**A 把"创建瞬间持有副本"从"检查结论"变成"同一进程内的结构性事实"**——创建者就是持有者，中间没有 ACK、没有第二次 IPC、没有可被插入的崩溃点。B 无论加多少检查，都是"先确认、后动作"，确认与动作之间的窗口永远存在；C师 已经指出这一点不可接受。
-
-**A 的代价（如实列出，不隐藏）**
-
-1. Guardian 从"旁路见证者"变成"创建者"：`CreateProcessW`、`STARTUPINFOEXW`、`HANDLE_LIST`、管道、环境块这些逻辑从 Scheduler 移到 Guardian；`jobobject.py` 由 Guardian 进程使用。
-2. **能力探测必须在 Guardian 进程里跑**（§5.3），否则探测的不是真正执行创建的那个进程的代码路径。
-3. 每次创建多两次句柄复制（进程句柄、管道读端）与一次 job 句柄复制；任何一次失败都要 Guardian 清理并写证据。
-4. Guardian 崩溃时的可恢复性依赖"Scheduler 已拿到 job 句柄副本"（W6 起）；W5 之前崩 ⇒ 子进程随 Job 一起被内核杀掉、但**无 E1** ⇒ `BLOCKED`。
-
-### 5.2 句柄白名单（权威持有者：Guardian）
-
-| 句柄 | 谁创建 | 白名单 | 继承 | 说明 |
-| --- | --- | --- | --- | --- |
-| Job 句柄 | Guardian | ❌ | 否 | Guardian 权威持有；副本 dup 给 Scheduler 供查询/确认 |
-| 管道写端 `w` | Guardian | ✅ | 是 | 子进程 stdout/stderr（同一句柄） |
-| NUL 读端 | Guardian | ✅ | 是 | 子进程 stdin（读到 EOF） |
-| 管道读端 `r` | Guardian | ❌ | 否（`SetHandleInformation` 清位） | dup 给 Scheduler，`SinglePipeLog` 使用 |
-| 子进程句柄 | Guardian（`pi.hProcess`） | ❌ | 否 | dup 给 Scheduler，用于 `WaitForSingleObject`/`GetExitCodeProcess` |
-| SQLite / 日志 / 管道控制句柄 | Scheduler / Guardian | ❌ | 否 | 由 `HANDLE_LIST` 再兜一层 |
-
-语义：`bInheritHandles=TRUE` + `HANDLE_LIST=[w,nul]` ⇒ 只有这两个进子进程；其余一律不继承【实测（单句柄场景）】。
-
-### 5.3 能力探测（在 Guardian 进程内执行，R4：真实两句柄）
-
-探测位置从 Scheduler 移到 **Guardian 进程**，因为它才是执行 `CreateProcessW` 的进程；Scheduler 通过 `hello` 读取其结论。
+#### 5.1.2 交接协议（拉取式）
 
 ```
-Guardian 启动时（不创建任何进程、不触碰 GPU）：
- 1  probe_job = CreateJobObjectW ; SetInformationJobObject(KILL_ON_JOB_CLOSE) ; 读回
- 2  CreatePipe(&pr,&pw,&sa_inherit) ; SetHandleInformation(pr, INHERIT, 0)
- 3  probe_nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE,
-                            &sa_inherit, OPEN_EXISTING, 0, NULL)
- 4  InitializeProcThreadAttributeList(NULL,2,0,&size) → 分配 → Initialize(buf,2,0,&size)
- 5  UpdateProcThreadAttribute(JOB_LIST, &probe_job, sizeof(HANDLE))
- 6  UpdateProcThreadAttribute(HANDLE_LIST, (HANDLE[2]){pw, probe_nul}, 2*sizeof(HANDLE))
- 7  记录每个调用的 ret / GetLastError；GetHandleInformation 确认两个句柄都可继承
- 8  （诊断）用不可继承句柄再试一次 HANDLE_LIST，记录返回码，不作门禁
- finally: DeleteProcThreadAttributeList ; CloseHandle(probe_nul/pw/pr/probe_job)
+ 1  G: CreateJobObjectW → SetInformationJobObject(KILL_ON_JOB_CLOSE) → QueryInformationJobObject 读回
+      （LimitFlags 必须是 0x2000）
+ 2  G: 账本 job_created{token, limit_flags, job_handle_value, guardian_pid} + fsync
+ 3  G: 账本 spawn_intent{token, argv_sha256, at} + fsync
+ 4  G: 创建管道（写端可继承）+ NUL 句柄
+      CreateProcessW(EXTENDED_STARTUPINFO_PRESENT | JOB_LIST=[job] | HANDLE_LIST=[w,nul])
+ 5  G: 自核验 GetProcessId / GetProcessTimes / IsProcessInJob / ActiveProcesses
+ 6  G: 账本 spawn_result{pid, creation_time, job_active, is_in_job} + fsync
+ 7  G: 账本 handoff_ready{token, guardian_pid, job_handle_value, proc_handle_value,
+        pipe_handle_value} + fsync，并把同一内容作为 spawn 响应发给 S
+      —— 此时 **G 仍持有全部源句柄**，一个都不关
+ 8  S: OpenProcess(PROCESS_DUP_HANDLE, guardian_pid) → 对 3 个句柄**逐个自己**执行
+        DuplicateHandle(guardian, src, self, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)
+      （顺序：Job → 子进程 → 管道读端；任一失败立即关闭已成功的，转步骤 11）
+ 9  S: 用**自己刚创建**的句柄立即核验：IsProcessInJob(proc, job)==TRUE、
+        ActiveProcesses>=1、GetProcessId(proc)==pid、GetProcessTimes(proc)==creation_time
+      （子进程已瞬间退出 ⇒ ActiveProcesses==0 且退出码≠259 ⇒ membership=attested_exited）
+10  S: 账本 handoff_ack{token, verified:true, dup_handles:3, at} + fsync（经 G 写入）
+      → 任务才允许进入 RUNNING
+11  S（失败路径）：关闭本次已成功 dup 的句柄 → 不写 ack → 任务 failed(handoff_failed)
+      → G 终止该 Job、独立确认、写 cleanup_complete
+```
+
+**关键点**：
+
+- 步骤 8-9 中，**每个句柄的值都由 S 自己得到**（`DuplicateHandle` 的 out 参数），不存在"S 持有但不知值"的句柄。
+- G 在步骤 7 之后**不关闭任何源句柄**：它的 Job 句柄要保持到 E1（§5.7 H2）；管道写端在创建后按 §5.6 关闭；读端与子进程句柄在收到 `handoff_ack` 后才关（若一直没 ack，G 自身崩溃时随进程消失，而 S 的副本随 S 崩溃消失——两边都不会留下孤儿）。
+- **不许用 `handoff` 账本记录代替所有权证明**：账本只记"准备交接/是否 ack"，真正的所有权证据是"持有者对自己句柄的观测"（`IsProcessInJob`/`ActiveProcesses`/`GetExitCodeProcess`）。
+
+#### 5.1.3 失败关闭
+
+步骤 1-11 任一失败 ⇒ 确认式终止 + 关句柄 + 写证据 + 任务 failed；**不自动回退**挂起/Popen；`membership_at_creation_ok == unknown` 时禁止 RUNNING。
+
+### 5.2 句柄清单与归属（拉取式）
+
+| 句柄 | 创建者 | 持有者 | 值由谁知道 | 关闭时机 |
+| --- | --- | --- | --- | --- |
+| Job 句柄（源） | G | G | G | **E1 落盘后**（全程不早关） |
+| Job 句柄（副本） | **S 自己 dup** | S | S | 任务结束且 E1 后；或 S 崩溃（随进程消失） |
+| 子进程句柄（源） | G（`pi.hProcess`） | G | G | 收到 `handoff_ack` 后（或 G 崩溃） |
+| 子进程句柄（副本） | **S 自己 dup** | S | S | 任务结束；或 S 崩溃 |
+| 管道读端（源） | G | G | G | 收到 `handoff_ack` 后（或 G 崩溃） |
+| 管道读端（副本） | **S 自己 dup** | S | S | `SinglePipeLog` 结束时 |
+| 管道写端 | G | G（仅创建期间） | G | `CreateProcessW` 返回后立即关（子进程已继承） |
+| NUL 句柄 | G | G（仅创建期间） | G | 同上 |
+
+**不存在"隐藏持有者"**：任何一方都不允许把句柄推进对方进程；S 侧的每个句柄都是它在步骤 8 里自己创建、自己记下的。
+
+### 5.3 能力探测（Guardian 进程内，真实 `[w, nul]` 两句柄）
+
+探测位置在 **Guardian**（它才是执行 `CreateProcessW` 的进程）；Scheduler 通过 `hello` 读取结论。
+
+```
+Guardian 启动时（不创建进程、不触碰 GPU）：
+ 1 probe_job=CreateJobObjectW ; SetInformationJobObject(KILL_ON_JOB_CLOSE) ; Query 读回
+ 2 CreatePipe(&pr,&pw,&sa_inherit) ; SetHandleInformation(pr, INHERIT, 0)
+ 3 probe_nul=CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE,
+                         &sa_inherit, OPEN_EXISTING, 0, NULL)
+ 4 InitializeProcThreadAttributeList(NULL,2,0,&size) → 分配 → Initialize(buf,2,0,&size)
+ 5 UpdateProcThreadAttribute(JOB_LIST, &probe_job, sizeof(HANDLE))
+ 6 UpdateProcThreadAttribute(HANDLE_LIST, (HANDLE[2]){pw, probe_nul}, 2*sizeof(HANDLE))
+ 7 记录每个调用 ret/GetLastError；GetHandleInformation 确认两个句柄可继承
+ 8 （诊断，不作门禁）用不可继承句柄重试 HANDLE_LIST，记录返回码
+ finally: DeleteProcThreadAttributeList ; 关闭 probe_nul/pw/pr/probe_job
 ```
 
 - 结论经 `hello` 返回：`{custody_mode, probe:{ok, failed_at, error, negative_control, handle_list:["w","nul"]}}`。
-- 探测失败 ⇒ Guardian 拒绝一切 `spawn` 请求，Scheduler 从 `hello` 得知后 **拒绝所有 GPU 任务**（不入队、不建进程），`/health` 仍可用。
-- **不自动回退**挂起/Popen；探测 ≠ 生产（每次 `spawn` 仍逐步检查返回值）。
-- 生产与探测的唯一差异是命令行；`[w, nul]` 顺序、`cbSize`、继承位、Job 限制位必须逐位一致（T-D2-5）。
+- 失败 ⇒ Guardian 拒绝一切 `spawn`，Scheduler 拒绝所有 GPU 任务（不入队、不建进程），`/health` 仍可用；**不降级**。
+- 生产与探测唯一差异是命令行；`[w,nul]` 顺序、`cbSize`、继承位、Job 限制位必须逐位一致（T-D2-5）。
 
-### 5.4 证据位（`membership_at_creation_ok` 的定义统一）
+### 5.4 证据位（定义统一）
 
-| 证据位 | 谁产生 | 精确定义 | 落库 |
+| 证据位 | 谁产生 | 定义 | 落库 |
 | --- | --- | --- | --- |
-| `probe_ok` | Guardian | §5.3 全流程成功（两句柄真实句柄） | `attempts` 不存，`/api/state.custody_probe` |
-| `spawn_ok` | Guardian | `CreateProcessW` 返回 TRUE | `attempts.spawn_ok` |
-| `membership_at_creation_ok` | **Guardian 主证 + Scheduler 独立复核** | Guardian 在创建后立即用自己持有的 Job 句柄执行：`IsProcessInJob(child, job)==TRUE` **且** `ActiveProcesses>=1`；Scheduler 拿到句柄副本后再独立执行同样两项。两者都为真 ⇒ `verified`；只有 Guardian 侧为真而子进程已退出（`ActiveProcesses==0` 且退出码≠259）⇒ `attested_exited`；任一侧无法执行/失败 ⇒ `unknown` | `attempts.membership_at_creation_ok`（三态：`verified` / `attested_exited` / `unknown`） |
-| `control_verified` | Scheduler | `TerminateJobObject` 返回 TRUE 且随后观测到 `ActiveProcesses==0` | `attempts.control_verified` |
+| `probe_ok` | G | §5.3 全流程成功 | `/api/state.custody_probe` |
+| `spawn_ok` | G | `CreateProcessW` TRUE | `attempts.spawn_ok` |
+| `membership_at_creation_ok` | **G 主证 + S 独立复核** | G 用自己的 Job 句柄查 `IsProcessInJob(child,job)&&ActiveProcesses>=1`；S 用**自己 dup 的**句柄再查同样两项。两者都真 ⇒ `verified`；仅 G 侧真且子进程已退（`ActiveProcesses==0` 且退出码≠259）⇒ `attested_exited`（须带退出码）；任一侧无法执行 ⇒ `unknown` | `attempts.membership_at_creation_ok`（三态） |
+| `control_verified` | S | `TerminateJobObject` TRUE 且随后 `ActiveProcesses==0` | `attempts.control_verified` |
 
-**统一措辞（消除 §5.1 与 §5.4 的歧义）**：`membership_at_creation_ok` **不是**"创建后随便查一次"，而是"创建者（Guardian）与接收者（Scheduler）分别用各自的 Job 句柄各查一次 `IsProcessInJob`+`ActiveProcesses`"；`attested_exited` 只允许出现在"子进程瞬间退出"的情况下，且必须带退出码；`unknown` 一律不得进入 `RUNNING`（任务 `failed(membership_unknown)`）。
+`unknown` 一律禁止进入 RUNNING（`failed(membership_unknown)`）。
 
 ### 5.5 失败路径与 LimitFlags 校验
 
-- Guardian 读回 `LimitFlags != 0x2000`（含 `BREAKAWAY_OK`/`SILENT_BREAKAWAY_OK`）⇒ 拒绝创建，任务 `failed`。
-- 依据：Job 只有 `KILL_ON_JOB_CLOSE` 时孙进程请求 breakaway 仍留在 Job 内并被杀；带 `BREAKAWAY_OK` 则真的逃出并存活【实测（嵌套 Job 环境）】。
+- G 读回 `LimitFlags != 0x2000`（含 breakaway 位）⇒ 拒绝创建，任务 failed。
+- 依据：Job 只有 `KILL_ON_JOB_CLOSE` 时孙进程 breakaway 请求仍留在 Job 内；带 `BREAKAWAY_OK` 会真逃出【实测（嵌套 Job 环境）】。
 - 失败一律"确认式终止 + 关句柄 + 写证据"，不重试、不换路径。
 
 ### 5.6 输入/输出语义
 
-- stdin：`NUL` 句柄（Guardian 创建，进白名单），子进程读 stdin 立即 EOF，不会等输入。
-- stdout/stderr：Guardian 创建的**单管道**，写端进 `HANDLE_LIST`、创建后由 Guardian 关闭；读端 dup 给 Scheduler，交给 `SinglePipeLog`（`readline()` 语义不变）。
-- 若 Scheduler 在拿到读端前崩溃：Guardian 照常终止并确认；读端随 Scheduler 进程消失，无泄漏（Guardian 自己持有的那份在创建后已关）。
-- 日志 EOF 延迟：确认退出后 3s 仍无 EOF ⇒ Scheduler 强制关读端并记 `log_drain_forced`（不影响退出确认）。
+- stdin=`NUL`（G 创建，进白名单）；stdout/stderr=单管道写端（G 创建，进白名单，创建后关闭）。
+- 读端：G 持有 → S 在步骤 8 自己 dup → 交给 `SinglePipeLog`（`readline()` 语义不变）。
+- S 拿不到读端 ⇒ 该次 spawn 失败（无日志即无输出证据），G 终止并写清理证据。
+- 日志 EOF 延迟：确认退出后 3s 无 EOF ⇒ S 强制关读端并记 `log_drain_forced`。
 
-### 5.7 所有权不变式与时序（方案 A）
+### 5.7 所有权不变式（H1–H6，取代 O1′/O2/O3 中与交接相关的表述）
 
-| 不变式 | 内容 | 由什么保证 |
+| 编号 | 不变式 | 保证方式 |
 | --- | --- | --- |
-| **O1′** | **创建瞬间**的 Job 持有者 = 创建者 = Guardian（同一进程、同一段连续调用，握有句柄直到创建返回且核验完成） | 结构性：`CreateJobObjectW` 与 `CreateProcessW` 都在 Guardian 内，中间不关闭句柄、不依赖任何 ACK |
-| **O2** | 创建成功后 Scheduler 与 Guardian **同时**持有 Job 句柄（Guardian 原句柄 + Scheduler 副本），任一方存活 Job 即存活 | 交接时 `DuplicateHandle`；交接失败即终止并写证据 |
-| **O3** | Job 句柄只在 `guardian_observed cleanup_complete` 落盘后才全部关闭（崩溃导致的内核回收除外，且回收后按 §5.8 判 `BLOCKED`） | §8.5 `pending_readopt` + 关闭顺序 |
+| **H1** | **目标句柄只由将持有它的进程自己创建**（拉取式 dup）；任何进程不得把句柄推进另一个进程 | 协议：G 只发源句柄值，S 自己 `DuplicateHandle` |
+| **H2** | G 从创建到 E1 全程持有 Job 句柄，交接期间不关闭源句柄 | 关闭时机表（§5.2） |
+| **H3** | S 只承认"自己 dup 出来并立即验证过"的句柄；未 `handoff_ack` 不得进入 RUNNING | 步骤 9-10 |
+| **H4** | 不存在"持有者不知道值"的句柄 | 由 H1 直接推出（每个句柄的创建者=持有者=记录者） |
+| **H5** | 部分交接失败：S 关闭已成功的副本 → 不 ack → 报失败；G 终止 + 独立确认 | 步骤 11 |
+| **H6** | 账本只记录"意图/结果/里程碑"，**不替代所有权证明**；E1 只来自 G 对自己句柄的观测 | `handoff_ready`/`handoff_ack` 明确标注为非证据 |
+
+**所有权时序（成功路径）**
 
 ```
-时间 →
-Guardian : [CreateJob+limits]──[spawn_intent fsync]──[CreateProcessW]──[自核验]──[dup 句柄给 S]──[spawn_result fsync]──[响应]
-Scheduler:                                                        [收到副本]──[独立复核]──[RUNNING]
-句柄持有 :      G                       G                    G            G+S                     G+S
-账本     :  job_created            spawn_intent         （创建）      spawn_result         周期快照
+G: CreateJob(limits) → job_created → spawn_intent → CreateProcessW → 自核验
+   → spawn_result → handoff_ready(fsync) → 发响应（源句柄值）
+S:                                              → 自己 dup ×3 → 自查 → handoff_ack(fsync) → RUNNING
+句柄: G 持 job/proc/pipe 源；S 持 3 个副本（值只有 S 知道）
 ```
 
-**Job 维度状态机**
+### 5.8 崩溃窗口（拉取式交接）：W1–W8 + H1–H8
 
-| 状态 | 持有者 | 账本 | 崩溃时 |
-| --- | --- | --- | --- |
-| `JOB_CREATED` | G | `job_created` | G 崩 ⇒ 空 Job 随 KILL 消失，无子进程 ⇒ `NORMAL`（窗口 W2） |
-| `SPAWN_INTENT` | G | + `spawn_intent` | G 崩 ⇒ 可能有子进程也可能没有，无见证 ⇒ `BLOCKED`（W3） |
-| `SPAWNED` | G | + `spawn_result`（创建后即写，先于交接） | G 崩 ⇒ 子进程随 Job 被 KILL，但无 E1 ⇒ `BLOCKED`（W4/W5） |
-| `HANDOFF` | G + S | + `handoff` | G 崩 ⇒ S 仍有副本 ⇒ readopt 或就地确认（W6） |
-| `RUNNING` | G + S | + 快照 | 同上（W7） |
-| `CLEANED` | 可关 | `guardian_observed cleanup_complete` | — |
-| `LOST` | 无 | 有 `spawn_intent` 无 `cleanup_complete` | 只能等 `E2`（W8） |
+**创建边界（沿用第五轮）**
 
-### 5.8 崩溃窗口（方案 A）：W1–W8，并映射 C师 列出的 ACK 窗口
+| 窗口 | 持有者 | 子进程 | KILL | E1 | 接新任务 | 结论 |
+| --- | --- | --- | --- | --- | --- | --- |
+| W1 请求未达/Guardian 不在 | 无 | 否 | 不适用 | 不需要 | 可 | `interrupted(spawn_not_started)` → NORMAL |
+| W2 Job 建好、intent 前 G 崩 | G | 否 | 触发（空 Job） | 不需要 | 可 | `interrupted(custody_aborted_before_spawn)` → NORMAL |
+| W3 intent 后、创建前 G 崩 | 无 | 不确定 | 触发 | 不能 | 不可 | `BLOCKED` |
+| W4 创建期间 G 崩 | 无 | 可能 | 触发 | 不能 | 不可 | `BLOCKED` |
+| W5 创建成功、`handoff_ready` 前 G 崩 | 无 | 是 | 触发 | 不能 | 不可 | `BLOCKED` |
+| W6 `handoff_ready` 后、任一 dup 前 G 崩 | G（源仍在，但 G 死） | 是 | 触发 | 不能 | 不可 | `BLOCKED`（S 还没 dup，没有副本） |
+| W7 部分 dup 后 G 崩 | G（已死）+ S（部分副本） | 是 | **不触发**（S 持有 Job 副本） | 取决于 S：readopt 成 ⇒ E1；不成 ⇒ 仅 `scheduler_observed` | 复核前不可 | `VERIFY_PENDING` → E1 后 NORMAL；否则 BLOCKED |
+| W8 S 与 G 同崩 | 无（S 副本随进程消失） | 可能 | 触发 | 不能 | 不可 | `BLOCKED`；有 intent ⇒ 等 E2 |
 
-> ACK 已随方案 A 取消：**没有"先许可、后创建"这一步**。C师 列出的六个 ACK 窗口不再是独立窗口，而是被 A 的"创建者即持有者"消除，或合并到下表对应行。
+**交接边界（本轮新增，逐项对应 C师 列出的 7 个窗口）**
 
-| 窗口 | C师 对应 | 持有者 | 子进程 | KILL 触发 | 能否产生 E1 | 能否接新任务 | 结论 |
+| 编号 | 对应 C师 窗口 | 谁实际持有 Job 句柄 | 未知句柄 | KILL | E1 | 接新任务 | 结论 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **W1** 请求未达 / Guardian 不在 | ACK 发送后 G 崩（前段） | 无（未建 Job） | 否 | 不适用 | 不需要 | 可 | 账本无 `job_created` ⇒ `interrupted(spawn_not_started)` ⇒ `NORMAL` |
-| **W2** Job 建好、`spawn_intent` 前 G 崩 | ACK 发送后 G 崩 | G（随进程消失） | 否 | 触发（空 Job） | 不需要（无树） | 可 | 无 `spawn_intent` ⇒ 可证明未创建 ⇒ `interrupted(custody_aborted_before_spawn)` ⇒ `NORMAL` |
-| **W3** `spawn_intent` 后、`CreateProcessW` 前 G 崩 | Scheduler 收到 ACK 后 G 崩 / 创建前 G 崩 | 无（G 的句柄随进程消失） | 不确定 | 触发（空 Job） | **不能** | **不可** | 有 `spawn_intent` 无 `spawn_result` ⇒ 无法区分"未创建"与"已创建未记录" ⇒ `BLOCKED` |
-| **W4** `CreateProcessW` 执行中 G 崩 | 创建期间 G 崩 | 无（同上） | **可能** | **触发**（子进程若已建则被杀） | **不能** | **不可** | `BLOCKED(custody_lost_no_witness)` |
-| **W5** 创建成功、句柄交接前 G 崩 | 创建成功后、核验前 G 崩 | 无（G 死，S 还没拿到副本） | 是 | **触发** | **不能** | **不可** | `BLOCKED`；子进程已被内核杀，但没有人证明"整棵树退出" |
-| **W6** 句柄已 dup 给 S、响应前 G 崩 | 创建成功后 G 崩（S 已察觉前） | **G + S**（S 仍有副本） | 是 | **不触发** | 取决于 S：readopt 成 ⇒ 新 G 独立核验后可出 E1；不成 ⇒ 只有 `scheduler_observed` | 复核通过前不可 | `VERIFY_PENDING` → E1 后 `NORMAL`；否则 `BLOCKED` |
-| **W7** 运行中 G 崩 | ACK 后运行期 G 崩 | G + S | 是 | 不触发 | 同上 | 同上 | 同上 |
-| **W8** S 与 G 同时崩 | S 与 G 同时崩 | 无 | 可能 | 触发 | 不能 | 不可 | `BLOCKED`；有 `spawn_intent` ⇒ 只能等 `E2`；无 `spawn_intent` ⇒ 按 W2 处理 |
+| **H1** | `DuplicateHandle` 执行前 S 崩 | G | **无**（S 还没 dup） | 不触发 | G 能（S 死后清理） | E1 后 | S 重启读账本 ⇒ `interrupted(handoff_not_started)`；任务 failed |
+| **H2** | `DuplicateHandle` 执行中 S 崩 | G | **无**（dup 的句柄属于将死的 S，随进程消失） | 不触发 | G 能 | E1 后 | 同上；**不存在"S 已死但持有未知句柄"** |
+| **H3** | dup 成功、目标句柄值登记前 S 崩 | G | **无**（值在 S 手里，S 已死，句柄随进程消失） | 不触发 | G 能 | E1 后 | 同上 |
+| **H4** | S 收到句柄、持久化前 S 崩 | G | 无 | 不触发 | G 能 | E1 后 | 同上 |
+| **H5** | S 持久化后、发 ack 前 S 崩 | G | 无 | 不触发 | G 能 | E1 后 | 同上；账本无 `handoff_ack`，S 的副本随进程消失 |
+| **H6** | G 收到 ack 后、关闭源句柄前 G 崩 | S（副本） | **无** | **不触发**（S 持副本） | S 可 readopt 给新 G 后取得 E1 | 复核前不可 | `VERIFY_PENDING`；新 G `adopt_existing`（同样拉取式）→ E1 → NORMAL；否则 BLOCKED |
+| **H7** | 多句柄部分成功 | G + S（部分副本） | **无**（S 知道它 dup 了哪些） | 不触发 | G 能 | 复核前不可 | S 关闭已成功的副本、不 ack ⇒ G 终止 + E1 ⇒ 任务 failed；无残留 |
+| **H8** | S 与 G 同崩（含交接期） | 无（副本随进程消失） | **无** | 触发 | 不能 | 不可 | `BLOCKED`（有 intent）；只能等 E2 |
 
-**必须写死的判据**
+**结论（写死）**
 
-1. **W5 与 W6 的分界是"副本是否已到 Scheduler 手里"**；`handoff` 账本记录（`spawn_result` 之后、响应之前写）是唯一判据，不得用"应该已经 dup 了"推断。
-2. **W3/W4/W5/W8 一律 `BLOCKED`**：内核 KILL 触发不等于有人看见树退出；没有 `guardian_observed` 就不放行。
-3. **W6/W7 的恢复前提**：Scheduler 必须**保留**该 Job 句柄直到新 Guardian 独立核验（§8.5）；一旦 Scheduler 在保留期内崩溃 ⇒ 退化为 W8。
-4. **W2 的"可证明未创建"**依赖 `spawn_intent` 由 Guardian 在 `CreateProcessW` 之前 fsync；实现若顺序不对，W2 也必须 `BLOCKED`（T-R3-13 断言）。
-5. 任一窗口都还要满足第二个前提：`custody_mode=="joblist"` 且 Guardian 探测通过。
+1. **拉取式交接不存在"未知句柄"**：S 侧句柄一律由 S 自己创建；若 S 在创建后崩溃，句柄随进程销毁，不会让某项 `KILL_ON_JOB_CLOSE` 被永久阻止。
+2. **G 在交接期间不关闭源句柄**（H2），因此"G 收到 ack 后、关源句柄前崩"（H6）是唯一会留下"G 死、S 独占"的窗口，且可恢复。
+3. **`handoff_ready`/`handoff_ack` 不是所有权证明**；W5/W6 的分界仍以"G 的源句柄是否已随进程消失"与"S 是否已成功 dup"为准，账本仅用于判定"是否出现过 dup 尝试"。
+4. W3/W4/W5/W6/W8 与 H8 一律 `BLOCKED`；H1–H5、H7 由 G 的清理产 E1；H6 走 `VERIFY_PENDING`。
 
-### 5.9 创建边界故障注入测试（T-R3-10..T-R3-21）
+### 5.9 故障注入测试（T-R3-10..T-R3-30）
+
+**创建边界**
 
 | 编号 | 注入 | 关键断言 |
 | --- | --- | --- |
-| T-R3-10 | Guardian 不在 / 不响应 `spawn` | `CreateProcessW` 调用计数 0；无 PID；账本无 `spawn_intent`；任务 `failed(spawn_unreachable)` |
-| T-R3-11 | Job 建好、`spawn_intent` 前杀 G（W2） | 无子进程；重启 `interrupted(custody_aborted_before_spawn)`；NORMAL |
-| T-R3-12 | `spawn_intent` 后、创建前杀 G（W3） | `BLOCKED`；`blocked_reason=spawn_intent_without_result`；无命令可解锁 |
-| T-R3-13 | `CreateProcessW` 期间杀 G（W4） | `BLOCKED`；记录 intent/result 顺序；残留进程为 0（内核 KILL） |
-| T-R3-14 | 创建成功、交接前杀 G（W5） | `BLOCKED`；账本有 `spawn_result`、无 `handoff` |
-| T-R3-15 | 交接后、响应前杀 G（W6） | S 保留句柄；readopt 成 ⇒ 新 G 独立核验 ⇒ E1 ⇒ NORMAL；不成 ⇒ `VERIFY_PENDING` |
-| T-R3-16 | 运行中杀 G（W7） | 同上；期间新任务被拒；`pending_readopt=1` |
-| T-R3-17 | S 与 G 双杀（W8） | 有 intent ⇒ `BLOCKED`（无命令解锁）；无 intent ⇒ W2 处理；断言 intent fsync 早于创建 |
-| T-R3-18 | Guardian 侧 `JOB_LIST` 属性失败 | `unsupported`；拒绝 GPU 任务；无进程；探测句柄全关 |
-| T-R3-19 | Guardian 侧 `HANDLE_LIST` 属性失败 | 同上 + `pw`/`nul` 无泄漏 |
-| T-R3-20 | `CreateProcessW` 返回 FALSE | 无残留；管道/NUL/属性列表/Job 全释放；任务 `failed`；Guardian 写 `cleanup_complete(no_child)` |
-| T-R3-21 | **交接失败**（dup 进程句柄或管道读端失败） | Guardian 终止并写 `cleanup_complete`；S 任务 `failed`；无子进程；账本有 `handoff_failed` |
+| T-R3-10 | Guardian 不在/不响应 | `CreateProcessW` 调用 0；无 PID；无 `spawn_intent`；`failed(spawn_unreachable)` |
+| T-R3-11 | Job 建好、intent 前杀 G（W2） | 无子进程；`interrupted`；NORMAL |
+| T-R3-12 | intent 后、创建前杀 G（W3） | `BLOCKED`；无命令解锁 |
+| T-R3-13 | 创建期间杀 G（W4） | `BLOCKED`；断言 intent fsync 早于创建；残留 0 |
+| T-R3-14 | 创建成功、`handoff_ready` 前杀 G（W5） | `BLOCKED` |
+| T-R3-15 | `handoff_ready` 后、dup 前杀 G（W6） | `BLOCKED`；账本无 `handoff_ack` |
 
-共同断言：失败路径从不调用 `AssignProcessToJobObject`；进入 `RUNNING` 必须 `membership_at_creation_ok ∈ {verified, attested_exited}`；释放槽必须先有 `guardian_observed` E1（或 `E2`）；每条测试记录 **PID、creation_time、Job `ActiveProcesses`、句柄持有者、最终状态**；结束无残留进程、无悬挂句柄。
+**交接边界（本轮新增）**
+
+| 编号 | 注入 | 关键断言 |
+| --- | --- | --- |
+| T-R3-22 | dup 前 S 崩（H1） | G 持源句柄；S 重启后 `interrupted(handoff_not_started)`；无孤儿 |
+| T-R3-23 | `DuplicateHandle` 调用中 S 崩（H2） | 断言 S 侧无残留句柄（进程内句柄计数归零）；G 清理产 E1 |
+| T-R3-24 | dup 成功、登记前 S 崩（H3） | 同上；**断言不存在"S 持有但值未登记"的句柄**（注入句柄表快照对比） |
+| T-R3-25 | 登记后、ack 前 S 崩（H4/H5） | 同上；任务 failed；G E1 |
+| T-R3-26 | ack 后、G 关源句柄前 G 崩（H6） | S 保留副本；`adopt_existing` 后新 G 独立核验 ⇒ E1 ⇒ NORMAL；不成 ⇒ `VERIFY_PENDING` |
+| T-R3-27 | 部分交接（Job 成功、进程句柄失败）（H7） | S 关闭已成功副本；G 终止 + E1；任务 `failed(handoff_partial)`；无残留 |
+| T-R3-28 | S 与 G 交接期同崩（H8） | `BLOCKED`；只有 E2 能解 |
+| T-R3-29 | **未知句柄不变量** | 注入"G 不发送 handoff_ready 直接崩溃"：断言 S 进程内**不存在**任何 Job 句柄（句柄值扫描/计数）；随后关闭 G 的最后句柄，`KILL_ON_JOB_CLOSE` **确实触发** |
+| T-R3-30 | **账本不能替代所有权** | 伪造 `handoff_ack` 记录但 S 实际没有句柄 ⇒ 恢复流程必须不认（`VERIFY_PENDING`/`BLOCKED`），且任务不得进 RUNNING |
+
+**共同断言（T-R3-10..30）**：失败路径从不 `AssignProcessToJobObject`；进 RUNNING 必须 `membership ∈ {verified, attested_exited}` 且 `handoff_ack` 已落盘；释放槽必须先有 `guardian_observed` E1（或 E2）；每条记录 PID、creation_time、`ActiveProcesses`、**句柄持有者与句柄值来源**、最终状态；结束无残留进程与悬挂句柄。
 
 ## 6. Job Object 进程树管理策略
 
@@ -523,12 +575,13 @@ PRAGMA user_version = 2;
 | 命令 | 发起 | 参数 | 守护者行为 | 响应 |
 | --- | --- | --- | --- | --- |
 | `hello` | 调度器 | `scheduler_pid`, `creation_time`, `epoch`, `version`, `boot_id`, `uptime` | 记录调度器身份；`OpenProcess(SYNCHRONIZE, scheduler_pid)` 存为 `hScheduler`；比对 `boot_id` 与账本；**返回自身能力探测结果** | `{ok, ledger_tail, guardian_pid, boot_id, uptime, custody_mode, probe{…}, protocol}` |
-| `job_create` | 调度器 | `attempt_id`, `job_token` | 由 Guardian `CreateJobObjectW` + 设并读回 `KILL_ON_JOB_CLOSE`（§5.1）；账本 `job_created{token, limit_flags}` + fsync | `{ok, token, limit_flags}` |
-| `spawn` | 调度器 | `attempt_id`, `token`, `argv`, `cwd`, `env` | Guardian：`spawn_intent` fsync → `CreateProcessW`（`JOB_LIST`+`HANDLE_LIST`=§5.1）→ 自核验（PID/creation_time/`IsProcessInJob`/`ActiveProcesses`）→ `DuplicateHandle`（进程句柄、管道读端、Job 句柄副本）给调度器 → `spawn_result` + `handoff` fsync → 响应 | `{ok, pid, creation_time, job_active, is_in_job, handles:{proc, pipe, job}, evidence_seq}` |
+| `job_create` | 调度器 | `attempt_id`, `job_token` | 由 Guardian `CreateJobObjectW` + 设并读回 `KILL_ON_JOB_CLOSE`（§5.1）；账本 `job_created{token, limit_flags, job_handle_value, guardian_pid}` + fsync | `{ok, token, limit_flags}` |
+| `spawn` | 调度器 | `attempt_id`, `token`, `argv`, `cwd`, `env` | Guardian：`spawn_intent` fsync → `CreateProcessW`（`JOB_LIST`+`HANDLE_LIST`）→ 自核验 → `spawn_result` + `handoff_ready{job/proc/pipe 源句柄值}` fsync → 响应；**不执行 DuplicateHandle** | `{ok, pid, creation_time, job_active, is_in_job, src:{job,proc,pipe}, guardian_pid}` |
+| `handoff_ack` | 调度器 | `attempt_id`, `verified:true`, `dup_handles:3` | Guardian 核对自己仍持有源句柄、账本无冲突 → 账本 `handoff_ack` + fsync；**ack 之后**才允许调度器进入 RUNNING（由调度器自身逻辑保证） | `{ok, evidence_seq}` |
 | `attach_child` | 调度器 | `attempt_id`, `pid`, `creation_time` | 并入 `known_set`（Guardian 侧同时已登记） | `{ok}` |
 | `snapshot_processes` | 调度器 | `attempt_id`, `pids:[{pid, creation_time}]` | 合并进 `known_set`（§8.3）；集合变化才写账本 | `{ok, known_count}` |
 | `release_job` | 调度器（**仅请求，不下结论**） | `attempt_id`, `reason` | Guardian **独立核验**：`ActiveProcesses==0` + `known_set` 逐项四分类（无 `unknown`）→ 自己写 `cleanup_complete{evidence:"guardian_observed"}`；**不接受调度器提供的任何"已清理"结论** | `{ok, evidence_seq}` |
-| `adopt_existing` | 调度器（守护者重启后） | `attempt_id`, `job_handle`(数值), `job_token` | `OpenProcess(PROCESS_DUP_HANDLE, scheduler_pid)` → `DuplicateHandle` 到自身 → 账本 `guardian_readopt` + fsync（证据链中断后重建） | `{ok, evidence_seq}` |
+| `adopt_existing` | 调度器（守护者重启后） | `attempt_id`, `job_token`, `scheduler_pid`, `src_job_handle` | **新 Guardian 自己** `OpenProcess(PROCESS_DUP_HANDLE, scheduler_pid)` → `DuplicateHandle` 到自身（拉取式，值由新 G 得到）→ 账本 `guardian_readopt` + fsync | `{ok, evidence_seq}` |
 | `query_job` | 调度器（恢复期/守护者丢失后） | `attempt_id` | 返回 `ActiveProcesses`、`known_set` 逐项判定、句柄是否仍被持有 | `{ok, active, known:[…], held}` |
 | `cleanup_status` | 调度器 | — | 各 attempt 的清理状态与最近一次读数 | `{ok, jobs:[…]}` |
 | `heartbeat` | 调度器 | `epoch`, `at` | 仅记录（**判活只靠进程句柄**，心跳不参与生死判定） | `{ok}` |
@@ -713,7 +766,7 @@ CreateNamedPipeW(L"\\\\.\\pipe\\tela-gpu-custody-v1",
 | 情况 | 处置 |
 | --- | --- |
 | 空闲时守护者死 | `guardian_lost=true` → 拒绝新 GPU 任务 → 重启守护者 + `hello` → 成功则恢复；失败则保持拒绝 |
-| 有任务运行、且**调度器已持 Job 副本**（W6/W7），重启守护者成功（≤10s） | 对新守护者 `adopt_existing`（调度器把手中的 Job 句柄 dup 给新 Guardian）+ 重新 `attach_child` + 立即 `snapshot_processes`；成功 ⇒ 账本 `guardian_readopt`，`guardian_lost=false`，**恢复接活**（证据链重建） |
+| 有任务运行、且**调度器已持 Job 副本**（W7/H6），重启守护者成功（≤10s） | 新 Guardian 用 `adopt_existing` **自己**从调度器进程拉取副本（`DuplicateHandle` 到新 G，值由新 G 得到）+ `attach_child` + 立即 `snapshot_processes`；成功 ⇒ 账本 `guardian_readopt`，`guardian_lost=false`，**恢复接活** |
 | 有任务运行、重启守护者失败（>10s） | `guardian_lost=true` → 拒绝新 GPU 任务 → 调度器**自己**确认式终止（它持 Job 句柄）→ 账本写 `cleanup_self_reported{by:"scheduler", evidence:"scheduler_observed"}`（**审计，不是 `cleanup_complete`、更不是 E1**）→ 任务 `failed(guardian_lost)` → 状态进 **`VERIFY_PENDING`**：**保持该 Job 句柄不关**，等新守护者 `adopt_existing` 并**独立**复核；复核通过 ⇒ 守护者自己写 `guardian_observed cleanup_complete` ⇒ 才允许 `NORMAL` 与关闭句柄 |
 | 有任务运行、但**调度器还没拿到副本**（W4/W5） | 调度器无从接管：Job 句柄随 Guardian 死亡而关闭 → 内核 KILL；无见证 ⇒ 直接 `BLOCKED`（不尝试 readopt） |
 | 调度器在处置/等待复核期间也崩溃 | 没有 `guardian_observed` ⇒ 下次启动 **`BLOCKED`**，只能靠 `E2` |
@@ -906,6 +959,9 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | F-24 | 创建后核验（PID/creation_time/`IsProcessInJob`/`ActiveProcesses`）任一项失败 | 确认式终止 + 任务 `failed`；**不得进入 RUNNING**；不得重试为挂起/Popen 路径 |
 | F-25 | **句柄交接失败**（进程句柄/管道读端/Job 副本任一 dup 失败） | Guardian 终止该 Job 并写 `cleanup_complete`；调度器任务 `failed(handoff_failed)`；账本记 `handoff_failed`；无子进程残留 |
 | F-26 | `membership_at_creation_ok == unknown`（Guardian 与调度器两侧无法确证） | 任务 `failed(membership_unknown)`，不得进入 RUNNING |
+| F-27 | 任何进程尝试把句柄"推"进另一进程（push 式 dup） | 协议层拒绝；只允许拉取式（目标持有者自己 `DuplicateHandle`） |
+| F-28 | 交接部分成功（job 成功、proc/pipe 失败） | S 关闭已成功副本、不写 ack；G 终止 + E1；任务 `failed(handoff_partial)` |
+| F-29 | 账本出现 `handoff_ack` 但 S 实际无句柄（伪造/错序） | 不认；任务不得 RUNNING；恢复走 `VERIFY_PENDING`/`BLOCKED`；账本不替代所有权证明 |
 
 ---
 
@@ -926,7 +982,7 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 
 ---
 
-## 14. 测试矩阵（保留原有全部；新增 62 项）
+## 14. 测试矩阵（保留原有全部；新增 71 项）
 
 ### 14.1 保留（不得删除、不得弱化）
 
@@ -991,6 +1047,15 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | T-R3-19 | **R3/HandleList 失败** | 同上 + `pw`/`nul` 无泄漏 |
 | T-R3-20 | **R3/创建失败** | `CreateProcessW` FALSE ⇒ 无残留、句柄全释放、`failed`、Guardian 写 `cleanup_complete(no_child)` |
 | T-R3-21 | **R3/交接失败** | dup 任一失败 ⇒ Guardian 终止并写 `cleanup_complete`；任务 `failed(handoff_failed)`；账本 `handoff_failed` |
+| T-R3-22 | **R3/H1** dup 前 S 崩 | G 持源句柄；S 重启 `interrupted(handoff_not_started)`；无孤儿 |
+| T-R3-23 | **R3/H2** dup 调用中 S 崩 | S 进程内无残留句柄（计数归零）；G 清理产 E1 |
+| T-R3-24 | **R3/H3** dup 成功、登记前 S 崩 | 不存在"S 持有但值未登记"的句柄；G E1 |
+| T-R3-25 | **R3/H4/H5** 登记后、ack 前 S 崩 | 同上；任务 failed；G E1；账本无 `handoff_ack` |
+| T-R3-26 | **R3/H6** ack 后、G 关源句柄前 G 崩 | S 保留副本；新 G `adopt_existing` 拉取 + 独立核验 ⇒ E1 ⇒ NORMAL；不成 ⇒ `VERIFY_PENDING` |
+| T-R3-27 | **R3/H7** 部分交接（Job 成功、进程句柄失败） | S 关已成功副本、不 ack；G 终止 + E1；`failed(handoff_partial)`；无残留 |
+| T-R3-28 | **R3/H8** 交接期双崩 | `BLOCKED`；只有 E2 能解 |
+| T-R3-29 | **R3/未知句柄不变量** | G 不发 `handoff_ready` 即崩 ⇒ S 进程内**无** Job 句柄；关闭 G 最后句柄后 `KILL_ON_JOB_CLOSE` **确实触发** |
+| T-R3-30 | **R3/账本≠所有权** | 伪造 `handoff_ack` 但 S 无句柄 ⇒ 不认；不得 RUNNING；`VERIFY_PENDING`/`BLOCKED` |
 | T-R2-5 | `TERMINATING` 持久化 | 进入后重开 DB：状态为 `terminating`，四列有值 |
 | T-R2-6 | `TERMINATING` 期间不启动下一任务 | 槽占用、下一任务保持 `queued`；延迟确认后释放并写 `pending_terminal_state` |
 | T-R2-7 | 终止失败槽不释放 | 注入 `TerminateJobObject=FALSE` ⇒ `failed(termination unconfirmed)`、`slot_held=true` |
@@ -1058,6 +1123,9 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | **R-25** | Guardian 成为创建者带来的集中风险（R3/A） | 高 | Guardian 需正确处理 argv/env/管道/句柄交接；任何一处 bug 都可能影响创建。用 T-R3-10..21 与 W6–W16 覆盖，未全绿前不接真实任务 |
 | **R-26** | 窗口 W2 的"无 E1 也放行"只靠 `spawn_intent` 的 fsync 顺序 | 高 | 若实现未保证顺序，该例外不成立；T-R3-13/17 会断言顺序，未通过前不得启用该例外 |
 | **R-27** | 窗口 W4 中"创建期间崩溃"的内核行为未实测 | 中 | 设计只依赖"已创建则必在 Job 内"，不依赖创建是否完成；由 T-R3-13 覆盖 |
+| **R-28** | 拉取式交接要求双方都能 `OpenProcess(PROCESS_DUP_HANDLE)`（R3/H1） | 中 | 同用户下通常成立；若被安全策略拒绝 ⇒ 交接失败、任务 failed，不降级 |
+| **R-29** | 源句柄值通过管道传递，同用户进程可见（R3/H1） | 低 | 同用户威胁模型不在范围内（R-10）；不声称防恶意同用户 |
+| **R-30** | 拉取式让 S 成为"第二持有者"，G 死后 Job 不会自动被内核清理（R3/H6） | 中 | 这是恢复能力的前提；代价是必须走 `VERIFY_PENDING`/`adopt_existing`，不能靠内核静默清理 |
 
 ---
 
@@ -1068,7 +1136,7 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | P0 | 设计定稿（本文件）+ C师 批复 | 不提交代码 | 批复记录 |
 | P1 | `jobobject.py`（Guardian 侧）：JobList + HandleList + NUL stdin + 真实句柄探测（`[w,nul]`）+ §5.1 创建顺序与自核验 + 句柄交接 + D1 三项确认；删除生产挂起路径 | 1 个 commit | T-D2-1..5、T-R3-4..8、T-R3-10/13/18..21、T-D1-1..3 绿 |
 | P2 | `db.py`/`models.py`：迁移 v2 + `TERMINATING` 持久化 + `known_set_json`/`evidence_quality`/`boot_id` 列 | 1 个 commit | T-R2-5/6/7 绿；旧库迁移演练 |
-| P3 | `guardian.py` + `custody.py`：**overlapped 管道（R6）**、`job_create`/`spawn`（Guardian 创建）、`spawn_intent`/`spawn_result`/`handoff` 落盘、attach/snapshot、`release_job` 独立核验、**四分类身份判定（R5）**、账本哈希链 | 1 个 commit | T-D4-1/4/5/6/11/12/13/15..20、T-R3-11/12/14/15/21 绿 |
+| P3 | `guardian.py` + `custody.py`：**overlapped 管道（R6）**、`job_create`/`spawn`（Guardian 创建）、`spawn_intent`/`spawn_result`/`handoff_ready`/`handoff_ack` 落盘、**拉取式交接（H1–H6）**、`release_job` 独立核验、**四分类身份判定（R5）**、账本哈希链 | 1 个 commit | T-D4-1/4/5/6/11/12/13/15..20、T-R3-11/12/14/15/21 绿 |
 | P4 | `gpuscheduler.py`：恢复判定（**E1 仅 guardian_observed**、**E2 boot identity（R8）**）、`RECOVERY_BLOCKED`、**删除 `--recovery-ack`**（D4-B）、`_release_slot` 收敛、`/api/custody` | 1 个 commit | T-D4-3/10/21..26 绿；BLOCKED 全路径拒绝 |
 | P5 | `gpuscheduler.py`：守护者丢失处置与 `adopt_existing`（D4-A）+ **`VERIFY_PENDING` 与句柄保留（R7）** + `guardian_lost` 门禁 | 1 个 commit | T-D4-7/8/9/22 绿 |
 | P6 | `netinfo.py` + serve 端口归属（D5）+ `serve_stop` FIFO 复核 | 1 个 commit | T-R4-7..11 绿 |
