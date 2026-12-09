@@ -1,113 +1,352 @@
-"""Relay a patch from someone without repo write access (C師) into b1-impl.
+#!/usr/bin/env python3
+"""Safely relay a patch into an allowed branch using an isolated Git worktree.
 
-Usage:
-  python relay_patch.py --patch c.patch --message msg.txt \
-      --author "C師 <c@example.com>" [--no-push] [--test]
+Example (PowerShell):
+  python tools/relay_patch.py --patch c.patch --message msg.txt `
+      --author "C師 <verified-email@example.com>" --test
 
-The patch is applied to the publish mirror, committed with --author so the
-credit stays with the original author, and pushed to the given branch.
+The script never resets or checks out the user's existing worktree. It creates
+an isolated temporary worktree from origin/<branch>, applies and tests there,
+then pushes the resulting commit. If push fails, the worktree is retained and
+its path and commit SHA are printed for recovery.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-GIT = Path(r"C:\Users\HP\Documents\deepseek-harness\default-workspace\tools\mingit\cmd\git.exe")
-REPO = Path(r"C:\Users\HP\Documents\deepseek-harness\default-workspace\b1-publish-work")
-TESTS = ["scheduler.tests.phase1_product_tests", "scheduler.tests.sim_tests"]
+from typing import Sequence
 
 
-def run(args, cwd=None, check=True):
-    p = subprocess.run([str(GIT)] + args if isinstance(args, list) else args,
-                       cwd=str(cwd or REPO), capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
-    if check and p.returncode != 0:
-        raise SystemExit(f"command failed: {args}\n{p.stdout}\n{p.stderr}")
-    return p
+PROTECTED_BRANCHES = {"b1-scheduler-review"}
+DEFAULT_BRANCH = "b1-impl"
+DEFAULT_TESTS = (
+    "scheduler.tests.phase1_product_tests",
+    "scheduler.tests.sim_tests",
+)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--patch", required=True)
-    ap.add_argument("--message")
-    ap.add_argument("--author", default="C師 <c-teacher@local>")
-    ap.add_argument("--branch", default="b1-impl")
-    ap.add_argument("--no-push", action="store_true")
-    ap.add_argument("--test", action="store_true")
-    args = ap.parse_args()
+class RelayError(RuntimeError):
+    pass
 
-    patch = Path(args.patch).resolve()
-    if not patch.is_file():
-        print(f"patch not found: {patch}")
-        return 2
-    # Normalize the patch to UTF-8 without BOM: chat/Windows editors often
-    # produce UTF-16 or BOM-prefixed text that `git apply` rejects.
-    raw = patch.read_bytes()
-    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+
+def run(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            list(command),
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+    except (OSError, UnicodeError) as exc:
+        raise RelayError(f"Cannot execute command {command!r}: {exc}") from exc
+
+    if check and result.returncode != 0:
+        raise RelayError(
+            f"Command failed (exit {result.returncode}): {command!r}\n"
+            f"--- stdout ---\n{result.stdout}\n"
+            f"--- stderr ---\n{result.stderr}"
+        )
+    return result
+
+
+def git(git_exe: str, args: Sequence[str], *, cwd: Path | None = None,
+        check: bool = True) -> subprocess.CompletedProcess[str]:
+    return run([git_exe, *args], cwd=cwd, check=check)
+
+
+def scratch_root(repo: Path) -> Path:
+    """Prefer a workspace-adjacent directory; %TEMP% cannot always host worktrees."""
+    candidate = repo.parent / "relay-worktrees"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / ".write-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return candidate
+    except OSError:
+        return Path(tempfile.mkdtemp(prefix="c-teacher-relay-"))
+
+
+def mirror_is_clean(git_exe: str, repo: Path) -> str:
+    """Return '' when clean, else a description; never mutates anything."""
+    status = git(git_exe, ["status", "--porcelain"], cwd=repo, check=False)
+    if status.returncode != 0:
+        return f"git status failed: {status.stderr.strip()}"
+    if status.stdout.strip():
+        return status.stdout.strip()
+    git_dir = repo / ".git"
+    for marker in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD"):
+        if (git_dir / marker).exists():
+            return f"operation in progress: {marker}"
+    return ""
+
+
+def allowed_branch(branch: str) -> bool:
+    if branch in PROTECTED_BRANCHES:
+        return False
+    return branch == DEFAULT_BRANCH or (
+        branch.startswith("c-review-")
+        and re.fullmatch(r"c-review-[A-Za-z0-9._-]+", branch) is not None
+    )
+
+
+def read_patch(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         text = raw.decode("utf-16")
     elif raw.startswith(b"\xef\xbb\xbf"):
         text = raw.decode("utf-8-sig")
     else:
-        text = raw.decode("utf-8", "replace")
-    text = text.replace("\r\n", "\n")
-    norm = Path(tempfile.mkdtemp()) / "patch.diff"
-    norm.write_text(text, encoding="utf-8", newline="\n")
-    patch = norm
+        text = raw.decode("utf-8")  # strict: never silently replace bytes
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
-    # clean tree on the target branch
-    run(["fetch", "origin"])
-    run(["checkout", args.branch])
-    run(["reset", "--hard", f"origin/{args.branch}"])
-    status = run(["status", "--porcelain"]).stdout.strip()
-    if status:
-        print("working tree is not clean:\n" + status)
+
+def _utf8_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Apply, test and push a patch in an isolated worktree."
+    )
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent,
+                        help="Git repository path (default: parent of this tools directory)")
+    parser.add_argument("--git", default=os.environ.get("GIT_EXE", "git"),
+                        help="Git executable or full path (default: git / GIT_EXE)")
+    parser.add_argument("--patch", required=True, type=Path)
+    parser.add_argument("--message", type=Path)
+    parser.add_argument("--author", required=True,
+                        help='Git author, e.g. "C師 <verified-email@example.com>"')
+    parser.add_argument("--branch", default=DEFAULT_BRANCH)
+    parser.add_argument("--python", default=sys.executable,
+                        help="Python interpreter for tests (default: this interpreter)")
+    parser.add_argument("--test-module", action="append", dest="test_modules",
+                        help="Test module; may be repeated. Defaults to the scheduler product and sim suites.")
+    parser.add_argument("--no-test", action="store_true",
+                        help="Explicitly skip tests (not recommended).")
+    parser.add_argument("--no-push", action="store_true",
+                        help="Create a local commit in the temporary worktree but do not push.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    _utf8_console()
+    args = parse_args()
+
+    # Reject unsafe destinations before any Git operation.
+    if not allowed_branch(args.branch):
+        print(
+            f"REFUSED: target branch {args.branch!r} is not allowed. "
+            f"Protected branch: {', '.join(sorted(PROTECTED_BRANCHES))}.",
+            file=sys.stderr,
+        )
         return 2
 
-    check = run(["apply", "--check", "--3way", str(patch)], check=False)
-    if check.returncode != 0:
-        print("patch does not apply:\n" + check.stderr)
-        return 3
-    run(["apply", "--3way", str(patch)])
-    changed = run(["status", "--porcelain"]).stdout.strip()
-    if not changed:
-        print("patch produced no changes")
-        return 3
-    print("changed files:\n" + changed)
+    repo = args.repo.resolve()
+    patch_file = args.patch.resolve()
+    message_file = args.message.resolve() if args.message else None
 
-    if args.test:
-        ui = Path(r"D:\aipower\tela\ui")
-        py = Path(r"D:\aipower\.venv\Scripts\python.exe")
-        for mod in TESTS:
-            p = subprocess.run([str(py), "-m", mod], cwd=str(ui),
-                               capture_output=True, text=True,
-                               encoding="utf-8", errors="replace")
-            tail = (p.stdout or "").strip().splitlines()[-1:] or [""]
-            print(f"{mod}: exit={p.returncode} {tail[0]}")
-            if p.returncode != 0:
-                print("tests failed; patch left staged for inspection")
-                return 4
+    if not repo.is_dir():
+        print(f"Repository directory does not exist: {repo}", file=sys.stderr)
+        return 2
+    if not patch_file.is_file():
+        print(f"Patch file does not exist: {patch_file}", file=sys.stderr)
+        return 2
+    if message_file and not message_file.is_file():
+        print(f"Commit message file does not exist: {message_file}", file=sys.stderr)
+        return 2
+    if not args.author.strip() or "\n" in args.author or "\r" in args.author:
+        print("Invalid --author value.", file=sys.stderr)
+        return 2
 
-    run(["add", "-A"])
-    msg_file = None
-    if args.message and Path(args.message).is_file():
-        msg_file = str(Path(args.message).resolve())
-    cmd = ["commit", f"--author={args.author}"]
-    cmd += ["-F", msg_file] if msg_file else ["-m", "relay: patch from C師"]
-    out = run(cmd).stdout
-    sha = run(["rev-parse", "HEAD"]).stdout.strip()
-    print(f"committed {sha}")
-    print(out.strip()[:500])
+    try:
+        patch_text = read_patch(patch_file)
+    except (OSError, UnicodeError) as exc:
+        print(f"Patch encoding/read error: {exc}", file=sys.stderr)
+        return 2
+    if not patch_text.strip():
+        print("Patch is empty.", file=sys.stderr)
+        return 2
 
-    if not args.no_push:
-        run(["push", "origin", args.branch])
-        print(f"pushed {sha} to {args.branch}")
-    else:
-        print("(--no-push: commit kept local)")
-    return 0
+    temp_root = scratch_root(repo) / ("run-" + os.urandom(4).hex())
+    temp_root.mkdir(parents=True, exist_ok=True)
+    worktree = temp_root / "worktree"
+    keep_worktree = False
+    committed_sha: str | None = None
+
+    try:
+        # Confirm this is a Git repository first, then refuse to operate on a
+        # dirty mirror: nothing is reset, checked out or committed in it.
+        git(args.git, ["rev-parse", "--show-toplevel"], cwd=repo)
+        dirty = mirror_is_clean(args.git, repo)
+        if dirty:
+            print("REFUSED: the repository working tree is not clean; "
+                  "nothing was changed:", file=sys.stderr)
+            print(dirty, file=sys.stderr)
+            return 2
+        git(args.git, ["fetch", "origin", args.branch], cwd=repo)
+
+        base = git(
+            args.git, ["rev-parse", f"refs/remotes/origin/{args.branch}"], cwd=repo
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40,64}", base):
+            raise RelayError(f"Could not resolve origin/{args.branch} to a commit.")
+
+        # An isolated detached worktree avoids touching/resetting the user's tree.
+        git(args.git, ["worktree", "add", "--detach", str(worktree), base], cwd=repo)
+
+        normalized_patch = temp_root / "normalized.patch"
+        normalized_patch.write_text(patch_text, encoding="utf-8", newline="\n")
+
+        check = git(
+            args.git, ["apply", "--check", "--3way", str(normalized_patch)],
+            cwd=worktree, check=False
+        )
+        if check.returncode != 0:
+            raise RelayError(
+                "Patch check failed; no commit or push was made.\n"
+                f"{check.stdout}\n{check.stderr}"
+            )
+
+        git(args.git, ["apply", "--3way", str(normalized_patch)], cwd=worktree)
+
+        changed = git(args.git, ["status", "--porcelain"], cwd=worktree).stdout.strip()
+        if not changed:
+            raise RelayError("Patch applied no changes; nothing will be committed.")
+
+        print("Changed paths:")
+        print(changed)
+
+        if not args.no_test:
+            modules = args.test_modules or list(DEFAULT_TESTS)
+            ui_dir = worktree / "ui"
+            if not ui_dir.is_dir():
+                raise RelayError(f"Expected test source directory is missing: {ui_dir}")
+
+            test_env = os.environ.copy()
+            # Ensure imports resolve to the patched worktree, not another checkout.
+            existing_pythonpath = test_env.get("PYTHONPATH", "")
+            test_env["PYTHONPATH"] = (
+                str(ui_dir) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            )
+            probe = run(
+                [args.python, "-c",
+                 "import scheduler; print(scheduler.__file__)"],
+                cwd=ui_dir, check=False, env=test_env)
+            source = (probe.stdout or "").strip().splitlines()
+            source_path = Path(source[-1]).resolve() if source else None
+            if probe.returncode != 0 or source_path is None \
+                    or not source_path.is_relative_to(ui_dir.resolve()):
+                raise RelayError(
+                    "Tests would import code outside the patched worktree "
+                    f"(probe: {probe.stdout.strip() or probe.stderr.strip()}). "
+                    "Refusing to report a pass from another checkout.")
+            print(f"Tests import: {source_path}")
+            print(f"Testing patched source tree: {ui_dir}")
+            print(f"Python interpreter: {args.python}")
+
+            for module in modules:
+                result = run(
+                    [args.python, "-m", module],
+                    cwd=ui_dir,
+                    check=False,
+                    env=test_env,
+                )
+                print(
+                    f"TEST {module}: exit={result.returncode}\n"
+                    f"{result.stdout}\n{result.stderr}"
+                )
+                if result.returncode != 0:
+                    raise RelayError(
+                        f"Test failed: {module}. No commit or push was made."
+                    )
+
+        git(args.git, ["add", "-A"], cwd=worktree)
+        staged = git(args.git, ["diff", "--cached", "--name-only"], cwd=worktree).stdout
+        if not staged.strip():
+            raise RelayError("No staged changes after git add; refusing empty commit.")
+
+        commit_args = ["commit", f"--author={args.author}"]
+        if message_file:
+            commit_args += ["-F", str(message_file)]
+        else:
+            commit_args += ["-m", "relay: patch from C師"]
+        git(args.git, commit_args, cwd=worktree)
+
+        committed_sha = git(args.git, ["rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+        author = git(
+            args.git, ["show", "-s", "--format=%an <%ae>", "HEAD"], cwd=worktree
+        ).stdout.strip()
+        committer = git(
+            args.git, ["show", "-s", "--format=%cn <%ce>", "HEAD"], cwd=worktree
+        ).stdout.strip()
+
+        print(f"Commit: {committed_sha}")
+        print(f"Author: {author}")
+        print(f"Committer: {committer}")
+
+        if args.no_push:
+            keep_worktree = True
+            print("NOT PUSHED (--no-push). Temporary worktree retained:")
+            print(worktree)
+            return 0
+
+        push = git(
+            args.git,
+            ["push", "origin", f"HEAD:refs/heads/{args.branch}"],
+            cwd=worktree,
+            check=False,
+        )
+        if push.returncode != 0:
+            keep_worktree = True
+            print("PUSH FAILED. The local commit has been retained for recovery.",
+                  file=sys.stderr)
+            print(f"Commit SHA: {committed_sha}", file=sys.stderr)
+            print(f"Target branch: {args.branch}", file=sys.stderr)
+            print(f"Recovery worktree: {worktree}", file=sys.stderr)
+            print(push.stdout, file=sys.stderr)
+            print(push.stderr, file=sys.stderr)
+            return 5
+
+        print(f"PUSHED {committed_sha} to origin/{args.branch}")
+        return 0
+
+    except RelayError as exc:
+        print(f"RELAY FAILED: {exc}", file=sys.stderr)
+        if committed_sha:
+            print(f"Local commit SHA: {committed_sha}", file=sys.stderr)
+        return 4
+    finally:
+        if not keep_worktree:
+            if worktree.exists():
+                git(
+                    args.git,
+                    ["worktree", "remove", "--force", str(worktree)],
+                    cwd=repo,
+                    check=False,
+                )
+            shutil.rmtree(temp_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

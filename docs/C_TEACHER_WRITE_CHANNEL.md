@@ -83,3 +83,26 @@ python C:\Users\HP\WorkBuddy\2026-12-09-12-22-36\tools\relay_patch.py `
 ## 五、下次怎么配合（一句话版）
 
 > C師 改完 → 把 diff 或整份文件发出来 → 我落库并推 → 他用自己的插件读回来确认。
+
+## 六、relay_patch.py（C師 修订版 + DS 补齐）
+
+C師 提供了修订版脚本，DS 以他的版本为准，只补了他自己清单里仍缺的三处：
+
+| 补齐项 | 说明 |
+| --- | --- |
+| 脏仓库保护 | 在任何 git 写操作前检查 `status --porcelain` 与 rebase/merge 标记，不干净即 `exit 2`；脚本本身不再 reset/checkout 主工作区 |
+| 测试源码探针 | 测试前先 `import scheduler` 打印 `__file__`，不在 worktree 内即报错退出，杜绝"别的目录通过" |
+| 临时目录 | 本机 `%TEMP%` 无法创建 git worktree（实测 Permission denied），改用仓库同级的 `relay-worktrees/` |
+
+退出码：`0` 成功 / `2` 拒绝（分支或脏仓库或编码）/ `4` 阶段失败（补丁或测试或提交）/ `5` 推送失败（保留 SHA 与 worktree）。
+
+允许目标：`b1-impl`（默认）与 `c-review-<后缀>`；`b1-scheduler-review` 在程序内硬拒绝。
+
+用法：
+
+```powershell
+python tools/relay_patch.py --repo <mirror> --git <git.exe> --python <venv python> `
+  --patch c.patch --author "C師 <邮箱>" --test-module scheduler.tests.phase1_product_tests
+```
+
+测试：`python tools/test_relay_patch.py`（一次性裸仓库，不联网），7 项全过。

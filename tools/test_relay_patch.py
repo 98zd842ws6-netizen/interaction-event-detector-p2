@@ -1,0 +1,240 @@
+"""Failure-mode tests for tools/relay_patch.py (C師's 7 required cases).
+
+Every test builds its own bare remote + mirror under the DSH workspace, so no
+network access and no contact with the real publish mirror or D:\aipower\tela.
+
+Run:
+  D:\\aipower\\.venv\\Scripts\\python.exe D:\\aipower\\tela\\tools\\test_relay_patch.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+GIT = os.environ.get(
+    "RELAY_GIT",
+    r"C:\Users\HP\Documents\deepseek-harness\default-workspace\tools\mingit\cmd\git.exe")
+PY = sys.executable
+SCRATCH = Path(r"C:\Users\HP\Documents\deepseek-harness\default-workspace\_relay-tests")
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+RES = []
+
+
+def rec(name, ok, detail=""):
+    RES.append({"name": name, "ok": bool(ok), "detail": str(detail)[:700]})
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} :: {detail}", flush=True)
+
+
+def git(cwd, *args):
+    p = subprocess.run([GIT, "-C", str(cwd)] + list(args), capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} in {cwd}: {p.stderr}")
+    return p.stdout.strip()
+
+
+def make_fixture(base: Path):
+    remote = base / "remote.git"
+    seed = base / "seed"
+    seed.mkdir()
+    git(seed, "init", "-q", "-b", "main")
+    sched = seed / "ui" / "scheduler"
+    sched.mkdir(parents=True)
+    (sched / "__init__.py").write_text('VERSION = "1"\n', encoding="utf-8")
+    (sched / "sentinel.py").write_text('STATE = "original"\n', encoding="utf-8")
+    fake = sched / "faketests"
+    fake.mkdir()
+    (fake / "__init__.py").write_text("", encoding="utf-8")
+    # passes only when the imported scheduler lives under cwd and is patched
+    (fake / "pass_mod.py").write_text(
+        "import json, os, pathlib\n"
+        "import scheduler\n"
+        "f = pathlib.Path(scheduler.__file__).resolve()\n"
+        "sent = (f.parent / 'sentinel.py').read_text(encoding='utf-8')\n"
+        "ok = f.is_relative_to(pathlib.Path(os.getcwd()).resolve()) "
+        "and 'patched' in sent\n"
+        "print(json.dumps({'file': str(f), 'patched': 'patched' in sent, 'ok': ok}))\n"
+        "raise SystemExit(0 if ok else 3)\n", encoding="utf-8")
+    (fake / "fail_mod.py").write_text(
+        "print('INTENTIONAL FAILURE')\nraise SystemExit(1)\n", encoding="utf-8")
+    git(seed, "add", "-A")
+    for k, v in (("user.name", "Seed"), ("user.email", "seed@test.local")):
+        git(seed, "config", k, v)
+    git(seed, "commit", "-q", "-m", "seed")
+    git(base, "init", "--bare", "-q", str(remote))
+    git(seed, "remote", "add", "origin", str(remote))
+    git(seed, "push", "-q", "origin", "main")
+    git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    for b in ("b1-impl", "b1-scheduler-review"):
+        git(seed, "push", "-q", "origin", f"main:refs/heads/{b}")
+
+    mirror = base / "mirror"
+    git(base, "clone", "-q", str(remote), str(mirror))
+    git(mirror, "config", "user.name", "Relay")
+    git(mirror, "config", "user.email", "relay@test.local")
+    git(mirror, "fetch", "-q", "origin")
+    git(mirror, "checkout", "-q", "b1-impl")
+    return remote, mirror
+
+
+def diff(old: str, new: str, path: str = "ui/scheduler/sentinel.py") -> str:
+    return (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            f"@@ -1 +1 @@\n-{old}\n+{new}\n")
+
+
+def relay(mirror: Path, patch: Path, *extra):
+    env = dict(os.environ)
+    env["GIT_EXE"] = GIT
+    return subprocess.run(
+        [PY, str(TOOLS / "relay_patch.py"), "--repo", str(mirror),
+         "--git", GIT, "--python", PY, "--patch", str(patch),
+         "--author", "C師 <c@example.com>", *extra],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env)
+
+
+def write(path: Path, text: str, encoding="utf-8"):
+    path.write_text(text, encoding=encoding)
+
+
+def case_tracked_dirty(base: Path):
+    remote, mirror = make_fixture(base)
+    head = git(mirror, "rev-parse", "HEAD")
+    target = mirror / "ui" / "scheduler" / "sentinel.py"
+    write(target, 'STATE = "local-edit"\n')
+    patch = base / "p.patch"
+    write(patch, diff('STATE = "original"', 'STATE = "patched"'))
+    p = relay(mirror, patch)
+    ok = (p.returncode == 2 and git(mirror, "rev-parse", "HEAD") == head
+          and "local-edit" in target.read_text(encoding="utf-8"))
+    rec("R-1 tracked modification: refused, not reset, edit kept", ok,
+        f"exit={p.returncode} head_same={git(mirror,'rev-parse','HEAD')==head}")
+
+
+def case_untracked(base: Path):
+    remote, mirror = make_fixture(base)
+    extra = mirror / "keep-me.txt"
+    write(extra, "do not delete\n")
+    patch = base / "p.patch"
+    write(patch, diff('STATE = "original"', 'STATE = "patched"'))
+    p = relay(mirror, patch)
+    ok = p.returncode == 2 and extra.exists() and extra.read_text(
+        encoding="utf-8").strip() == "do not delete"
+    rec("R-2 untracked file: refused, file not deleted", ok,
+        f"exit={p.returncode} kept={extra.exists()}")
+
+
+def case_tests_on_patched_source(base: Path):
+    remote, mirror = make_fixture(base)
+    patch = base / "p.patch"
+    write(patch, diff('STATE = "original"', 'STATE = "patched"'))
+    p = relay(mirror, patch, "--test-module", "scheduler.faketests.pass_mod",
+              "--no-push")
+    out = p.stdout + p.stderr
+    ok = (p.returncode == 0 and "Tests import:" in out
+          and "_relay-tests" in out and "TEST scheduler.faketests.pass_mod: exit=0" in out)
+    rec("R-3 tests import and run the patched worktree", ok,
+        f"exit={p.returncode} " + " | ".join(
+            x for x in out.splitlines() if "Tests import" in x or "TEST " in x)[:420])
+
+
+def case_baseline_refused(base: Path):
+    remote, mirror = make_fixture(base)
+    head = git(mirror, "rev-parse", "HEAD")
+    before = git(remote, "rev-parse", "refs/heads/b1-scheduler-review")
+    patch = base / "p.patch"
+    write(patch, diff('STATE = "original"', 'STATE = "patched"'))
+    p = relay(mirror, patch, "--branch", "b1-scheduler-review")
+    after = git(remote, "rev-parse", "refs/heads/b1-scheduler-review")
+    ok = (p.returncode == 2 and "REFUSED" in (p.stdout + p.stderr)
+          and before == after and git(mirror, "rev-parse", "HEAD") == head)
+    rec("R-4 b1-scheduler-review refused before any write", ok,
+        f"exit={p.returncode} baseline_same={before==after}")
+
+
+def case_test_failure_no_push(base: Path):
+    remote, mirror = make_fixture(base)
+    before = git(remote, "rev-parse", "refs/heads/b1-impl")
+    patch = base / "p.patch"
+    write(patch, diff('STATE = "original"', 'STATE = "patched"'))
+    p = relay(mirror, patch, "--test-module", "scheduler.faketests.fail_mod")
+    after = git(remote, "rev-parse", "refs/heads/b1-impl")
+    ok = p.returncode == 4 and before == after and "Test failed" in (p.stdout + p.stderr)
+    rec("R-5 test failure: exit 4, no commit, no push", ok,
+        f"exit={p.returncode} remote_same={before==after}")
+
+
+def case_push_failure_reports(base: Path):
+    remote, mirror = make_fixture(base)
+    hook = remote / "hooks" / "pre-receive"
+    write(hook, "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    patch = base / "p.patch"
+    write(patch, diff('STATE = "original"', 'STATE = "patched"'))
+    p = relay(mirror, patch, "--no-test")
+    out = p.stdout + p.stderr
+    ok = (p.returncode == 5 and "PUSH FAILED" in out
+          and "Commit SHA:" in out and "Recovery worktree:" in out
+          and "PUSHED" not in out)
+    rec("R-6 push failure: exit 5, SHA + worktree reported, no false success",
+        ok, f"exit={p.returncode}")
+
+
+def case_encodings(base: Path):
+    remote, mirror = make_fixture(base)
+    body = diff('STATE = "original"', 'STATE = "patched"')
+    utf16 = base / "u16.patch"
+    utf16.write_bytes(b"\xff\xfe" + body.encode("utf-16-le"))
+    p1 = relay(mirror, utf16, "--no-test", "--no-push")
+    utf8bom = base / "u8bom.patch"
+    utf8bom.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    p2 = relay(mirror, utf8bom, "--no-test", "--no-push")
+    bad = base / "bad.patch"
+    bad.write_bytes(b"diff --git a/x b/x\n\xff\xfe\xfa bad bytes")
+    p3 = relay(mirror, bad, "--no-test")
+    ok = (p1.returncode == 0 and p2.returncode == 0 and p3.returncode == 2
+          and "encoding" in (p3.stdout + p3.stderr).lower())
+    rec("R-7 UTF-16/UTF-8 BOM accepted, invalid UTF-8 rejected", ok,
+        f"u16={p1.returncode} u8bom={p2.returncode} bad={p3.returncode}")
+
+
+def main():
+    print("=" * 76)
+    print("RELAY PATCH TESTS (C師 7 cases; throwaway repos, no network)")
+    print("=" * 76)
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(SCRATCH), ignore_cleanup_errors=True) as td:
+        for i, fn in enumerate((case_tracked_dirty, case_untracked,
+                                case_tests_on_patched_source, case_baseline_refused,
+                                case_test_failure_no_push, case_push_failure_reports,
+                                case_encodings)):
+            case = Path(td) / f"case{i}"
+            case.mkdir()
+            try:
+                fn(case)
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                rec(fn.__name__, False, f"EXCEPTION {type(exc).__name__}: {exc}")
+    passed = sum(1 for x in RES if x["ok"])
+    print("=" * 76)
+    print(f"RELAY TESTS {passed}/{len(RES)} passed")
+    (TOOLS / "relay_tests_results.json").write_text(
+        json.dumps(RES, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0 if passed == len(RES) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
