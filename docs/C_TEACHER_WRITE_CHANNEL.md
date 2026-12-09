@@ -59,10 +59,18 @@ python C:\Users\HP\WorkBuddy\2026-12-09-12-22-36\tools\relay_patch.py `
 4. 用 `--author` 提交，**作者是 C師**；
 5. 推到 `b1-impl`，回一个 commit SHA 给他。
 
-### 自测记录（刚刚真实跑过）
+### 自测记录（当前实现）
 
-- 造了一个测试补丁 → 应用成功 → commit `02f2d4c`，`Author: C師`；
-- 随后已 `reset --hard` 清掉，仓库仍停在 `d405314`，**没有污染**。
+> 历史说明：早期版本曾在镜像里直接提交再用 `reset --hard` 清掉，**该做法已废弃**，
+> 与现在的"绝不 reset 主工作区"原则冲突，仅作历史记录保留在这个段落之前。
+
+当前流程（`relay-fix` 分支）：
+
+1. 用一次性裸仓库 + 镜像跑 8 项故障测试，临时目录由 `tempfile` 独占创建、结束自动删除，
+   **不会删除任何预先存在的固定目录**；
+2. 真实镜像干跑：补丁应用到 `relay-worktrees/run-*/worktree`（独立 worktree），
+   提交后打印 Author / Committer / SHA，`--no-push` 时保留 worktree 供检查；
+3. 验证完毕用 `git worktree remove` 清理，主镜像 `git status` 保持干净。
 
 ## 三、还有一条可选通道（如果他的插件能"评论"）
 

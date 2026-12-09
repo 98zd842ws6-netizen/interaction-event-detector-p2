@@ -98,6 +98,21 @@ def mirror_is_clean(git_exe: str, repo: Path) -> str:
     return ""
 
 
+def parse_status(text: str) -> dict[str, str]:
+    """Map path -> XY status from `git status --porcelain` output."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if len(line) < 4:
+            continue
+        code, path = line[:2], line[3:].strip()
+        if " -> " in path:          # renames: keep the destination
+            path = path.split(" -> ", 1)[1]
+        path = path.strip('"')
+        if path:
+            out[path] = code
+    return out
+
+
 def allowed_branch(branch: str) -> bool:
     if branch in PROTECTED_BRANCHES:
         return False
@@ -235,8 +250,10 @@ def main() -> int:
         if not changed:
             raise RelayError("Patch applied no changes; nothing will be committed.")
 
+        expected = parse_status(changed)
         print("Changed paths:")
-        print(changed)
+        for path, code in expected.items():
+            print(f"  {code} {path}")
 
         if not args.no_test:
             modules = args.test_modules or list(DEFAULT_TESTS)
@@ -282,10 +299,25 @@ def main() -> int:
                         f"Test failed: {module}. No commit or push was made."
                     )
 
-        git(args.git, ["add", "-A"], cwd=worktree)
-        staged = git(args.git, ["diff", "--cached", "--name-only"], cwd=worktree).stdout
-        if not staged.strip():
-            raise RelayError("No staged changes after git add; refusing empty commit.")
+        after = parse_status(
+            git(args.git, ["status", "--porcelain"], cwd=worktree).stdout)
+        extras = sorted(set(after) - set(expected))
+        if extras:
+            print("NOT COMMITTED (produced by tests, outside the patch):")
+            for path in extras:
+                print(f"  {after[path]} {path}")
+
+        # Only the paths the patch touched may enter the commit.
+        git(args.git, ["add", "-A", "--", *sorted(expected)], cwd=worktree)
+        staged = [p for p in git(
+            args.git, ["diff", "--cached", "--name-only"], cwd=worktree
+        ).stdout.splitlines() if p.strip()]
+        unexpected_staged = sorted(set(staged) - set(expected))
+        if unexpected_staged:
+            raise RelayError(
+                "Staged paths outside the patch: " + ", ".join(unexpected_staged))
+        if not staged:
+            raise RelayError("No staged changes after add; refusing empty commit.")
 
         commit_args = ["commit", f"--author={args.author}"]
         if message_file:
