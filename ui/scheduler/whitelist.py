@@ -55,6 +55,7 @@ class BuiltCommand:
     channel: ExecChannel = ExecChannel.CLI
     http_plan: Optional[Dict[str, Any]] = None      # HTTP channel only
     serve_port: int = 0                             # SERVE_PROCESS health probe
+    plan: Dict[str, Any] = field(default_factory=dict)  # what will be sent
 
 
 
@@ -261,10 +262,27 @@ def _build_render(argv: List[str], p: Dict[str, Any], out: str) -> Any:
     size = _match(p.get("size", "960x544"), "size", r"\d{2,4}x\d{2,4}")
     w, h = (int(x) for x in size.split("x"))
     if not (64 <= w <= 4096 and 64 <= h <= 4096):
-        raise ValidationError("size: dimensions out of range")
+        raise ValidationError("size: dimensions out of range (64..4096)")
+    if w % 32 or h % 32:
+        raise ValidationError("size: width and height must be multiples of 32")
+    if w * h > 1400 * 1400:
+        raise ValidationError("size: too large for an 8GB card (max 1400x1400)")
+    if not (1 / 3.0 <= w / float(h) <= 3.0):
+        raise ValidationError("size: aspect ratio must stay between 1:3 and 3:1")
     argv += ["--size", size]
 
-    argv += ["--frames", _int(p.get("frames", 73), "frames", 1, 600)]
+    # Duration: the UI sends seconds; frames follow server.py's 17k+5 rule.
+    if p.get("seconds") is not None:
+        sec = _float(p["seconds"], "seconds", 0.5, 60.0)
+        total = int(round(float(sec) * 24))
+        k = max(1, int(round((total - 5) / 17.0)))
+        frames = 17 * k + 5
+    else:
+        frames = int(_int(p.get("frames", 73), "frames", 1, 600))
+    if not (1 <= frames <= 600):
+        raise ValidationError("frames: out of range")
+    argv += ["--frames", str(frames)]
+    p["__frames"] = frames
 
     seed = p.get("seed")
     if seed is not None and str(seed).lower() not in ("random", "-1", ""):
@@ -287,6 +305,10 @@ def _build_render(argv: List[str], p: Dict[str, Any], out: str) -> Any:
     prompt = _str(p.get("prompt"), "prompt", 1, 8000)
     argv += ["--prompt", prompt]
     argv += ["-o", out]
+    p["__plan"] = {"width": w, "height": h,
+                   "frames": int(p.get("__frames") or 0),
+                   "duration_s": round(int(p.get("__frames") or 0) / 24.0, 2),
+                   "size": size}
     return None
 
 
@@ -370,7 +392,8 @@ def validate_and_build(req: TaskRequest) -> BuiltCommand:
         _build_with_images(argv, p)
         built = BuiltCommand(argv=argv, task_type=task_type, operation=op,
                              output_path=out, timeout_override=p.get("timeout"),
-                             channel=ExecChannel.CLI)
+                             channel=ExecChannel.CLI,
+                             plan=dict(p.get("__plan") or {}))
 
     elif op == "serve_start":
         argv = [str(TELA_EXE), "serve"]

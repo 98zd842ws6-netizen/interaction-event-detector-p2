@@ -157,6 +157,109 @@ def test_web_index_and_files(tmpdir):
             pass
 
 
+def test_seconds_to_frames_matches_server_rule():
+    """Duration is sent as seconds; frames follow server.py's 17k+5 rule."""
+    cases = {8.7: 209, 11: 260, 15: 362}
+    bad = {}
+    for sec, expect in cases.items():
+        p = dict(T2V); p["seconds"] = sec
+        argv = argv_for(p)
+        got = int(argv[argv.index("--frames") + 1])
+        if got != expect:
+            bad[sec] = (got, expect)
+    rec("P-6 seconds -> frames (17k+5) matches server.py", not bad, f"mismatch={bad}")
+
+
+def test_plan_equals_sent_params():
+    """The plan echoed to the page must equal what goes into argv."""
+    req = TaskRequest(task_type="render", operation="render",
+                      params=dict(T2V, size="544x960", seconds=8.7))
+    built = wl.validate_and_build(req)
+    argv = built.argv
+    size = argv[argv.index("--size") + 1]
+    frames = int(argv[argv.index("--frames") + 1])
+    plan = built.plan or {}
+    ok = (plan.get("size") == size and plan.get("frames") == frames
+          and plan.get("width") == 544 and plan.get("height") == 960
+          and abs(float(plan.get("duration_s", 0)) - frames / 24.0) < 0.01)
+    rec("P-7 page plan == actual tela argv (size/frames/duration)", ok,
+        f"plan={plan} argv_size={size} argv_frames={frames}")
+
+
+def test_invalid_size_is_rejected_not_snapped():
+    """Bad sizes must raise a clear error instead of being silently changed."""
+    cases = [("960x540", "multiples of 32"),      # 540 not divisible by 32
+             ("1920x1088", "too large"),         # area > 1400x1400
+             ("2880x512", "aspect ratio")]       # ratio 5.6:1, area ok
+    results = {}
+    for size, expect in cases:
+        try:
+            argv_for(dict(T2V, size=size))
+            results[size] = "accepted"
+        except Exception as exc:
+            msg = str(exc)
+            results[size] = "ok" if expect in msg else msg
+    rec("P-8 invalid size rejected with explicit error (no silent snap)",
+        all(v == "ok" for v in results.values()), f"{results}")
+
+
+def test_page_markers():
+    """The page must carry the workstation UI, duration risks and orientation."""
+    page = gs.INDEX_HTML
+    need = {
+        "dark background": "--bg:#0f1115",
+        "orientation toggle": 'data-o="portrait"',
+        "custom width": 'id="w"',
+        "custom height": 'id="h"',
+        "duration 8.7": 'data-sec="8.7"',
+        "duration 11 risk": 'data-sec="11"',
+        "duration 15 disabled": 'data-sec="15" aria-pressed="false" disabled',
+        "duration 60 disabled": 'data-sec="60" aria-pressed="false" disabled',
+        "big preview stage": 'class="stage"',
+        "responsive grid": "max-width:900px",
+        "real params": "anyflow2_h3_t2va_33b_4step_bf16.safetensors:1.0:fold",
+        "frames rule in js": "17*k+5",
+    }
+    missing = [k for k, v in need.items() if v not in page]
+    rec("P-9 page contains workstation UI + duration risk options",
+        not missing, f"missing={missing}")
+
+
+def test_browser_open_only_for_own_service():
+    """Auto-open must not fire when the port belongs to another service."""
+    import webbrowser
+    from unittest import mock
+    opened = []
+    real_urlopen = gs.urllib.request.urlopen
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.payload = payload.encode()
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return self.payload
+
+    with mock.patch.object(webbrowser, "open", lambda u: opened.append(u)), \
+         mock.patch.object(gs.urllib.request, "urlopen",
+                           lambda url, timeout=1.0: FakeResp(
+                               json.dumps({"ok": True, "service": "other-app"}))):
+        gs._open_browser_when_ready("127.0.0.1", 9, timeout=0.6)
+    foreign = list(opened)
+    opened.clear()
+    with mock.patch.object(webbrowser, "open", lambda u: opened.append(u)), \
+         mock.patch.object(gs.urllib.request, "urlopen",
+                           lambda url, timeout=1.0: FakeResp(
+                               json.dumps({"ok": True, "service": "gpu-scheduler"}))):
+        gs._open_browser_when_ready("127.0.0.1", 9, timeout=0.6)
+    ours = list(opened)
+    rec("P-10 browser auto-open only after OUR /health answers",
+        not foreign and ours == ["http://127.0.0.1:9/"],
+        f"foreign={foreign} ours={ours}")
+
+
 OLD = {"ui/server.py": "cc58724efb6ea601935bca801d5218a7aed578d111e4ffe9c56504e41bb22ad3",
        "ui/longjob.py": "ae67ec66a4df3efe9b40bc51536977c314b869174e7f86eb4084f4c279fbbf7d",
        "ui/refjob.py": "97dd0728d52e502d520cf227549a004599e83a8226f991a6064380061f028fa5",
@@ -182,6 +285,11 @@ def main():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         for fn in (test_defaults_are_real_spec, test_audio_generate_adds_soundscape,
                    test_no_missing_model_references,
+                   test_seconds_to_frames_matches_server_rule,
+                   test_plan_equals_sent_params,
+                   test_invalid_size_is_rejected_not_snapped,
+                   test_page_markers,
+                   test_browser_open_only_for_own_service,
                    lambda: test_web_index_and_files(td),
                    test_old_services_unchanged):
             try:

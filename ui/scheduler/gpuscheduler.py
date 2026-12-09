@@ -262,7 +262,8 @@ class Scheduler:
 
         out = {"ok": True, "attempt_id": req.attempt_id, "job_id": req.job_id,
                "state": "queued", "queue_position": len(self._queue),
-               "channel": built.channel.value}
+               "channel": built.channel.value,
+               "plan": dict(getattr(built, "plan", {}) or {})}
         if built.channel is ExecChannel.CONTROL:
             out["async"] = True
             out["note"] = "control task queued; poll /api/tasks/<attempt_id>"
@@ -930,63 +931,184 @@ class RunningAttempt:
 # ---- HTTP layer -----------------------------------------------------------
 
 INDEX_HTML = """<!doctype html>
-<html lang="zh"><head><meta charset="utf-8">
-<title>Local AI Studio - 文生视频</title>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local AI Studio · 文生视频</title>
 <style>
-body{font-family:system-ui,Segoe UI,Microsoft YaHei;max-width:860px;margin:32px auto;padding:0 16px;color:#222}
-h1{font-size:22px}textarea{width:100%;height:96px;font:inherit;padding:8px}
-.row{display:flex;gap:12px;flex-wrap:wrap;margin:10px 0}
-label{font-size:13px;color:#555}input,select{font:inherit;padding:4px 6px;width:110px}
-button{padding:8px 18px;font:inherit;background:#1a6ee0;color:#fff;border:0;border-radius:6px;cursor:pointer}
-button:disabled{background:#999}#status{margin-top:14px;font-size:14px;white-space:pre-wrap}
-video{width:100%;margin-top:14px;background:#000;border-radius:6px}
-.hint{color:#777;font-size:12px}
+:root{--bg:#0f1115;--panel:#171a21;--panel2:#1d2129;--line:#272d38;--text:#e6e8ee;
+--muted:#98a2b3;--accent:#6ea8fe;--warn:#f0b429;--danger:#ff6b6b;--ok:#4ade80}
+*{box-sizing:border-box}html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.5 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;padding:18px 24px;border-bottom:1px solid var(--line)}
+h1{margin:0;font-size:16px;font-weight:600;letter-spacing:.3px}
+h1 small{color:var(--muted);font-weight:400;margin-left:10px;font-size:12px}
+.pill{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;color:var(--muted)}
+.pill.ok{color:var(--ok);border-color:#2a4a37}.pill.warn{color:var(--warn);border-color:#4a3f22}
+main{display:grid;grid-template-columns:minmax(340px,420px) 1fr;gap:20px;padding:20px 24px 28px;align-items:start}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
+.panel h2{margin:0 0 12px;font-size:13px;color:var(--muted);font-weight:600;letter-spacing:.4px;text-transform:uppercase}
+textarea{width:100%;min-height:120px;resize:vertical;background:var(--panel2);color:var(--text);
+border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit}
+label{display:block;font-size:12px;color:var(--muted);margin:14px 0 6px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:8px;
+padding:7px 12px;font:inherit;cursor:pointer}
+.chip[aria-pressed=true]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.chip:disabled{opacity:.45;cursor:not-allowed}
+.chip em{font-style:normal;color:var(--muted);font-size:11px;margin-left:6px}
+.chip.rec em{color:var(--ok)}.chip.risk em{color:var(--warn)}
+.row{display:flex;gap:10px;align-items:center}
+input[type=number],select{background:var(--panel2);color:var(--text);border:1px solid var(--line);
+border-radius:8px;padding:8px;font:inherit;width:100%}
+.note{font-size:12px;color:var(--muted);margin-top:6px}
+.note.bad{color:var(--danger)}.note.warn{color:var(--warn)}.note.ok{color:var(--ok)}
+button.go{margin-top:16px;width:100%;padding:11px;border:0;border-radius:8px;background:var(--accent);
+color:#0b1220;font:600 14px system-ui;cursor:pointer}
+button.go:disabled{background:#39414f;color:#8b94a3;cursor:not-allowed}
+.stage{background:#000;border:1px solid var(--line);border-radius:10px;overflow:hidden;aspect-ratio:16/9;
+display:flex;align-items:center;justify-content:center}
+.stage.portrait{aspect-ratio:9/16;max-height:62vh;margin:0 auto}
+video{width:100%;height:100%;object-fit:contain;background:#000}
+.status{margin-top:12px;font-size:13px;color:var(--muted);white-space:pre-wrap;word-break:break-all}
+.status .k{color:var(--text)}
+.status.err{color:var(--danger)}
+details{margin-top:10px;font-size:12px;color:var(--muted)}
+summary{cursor:pointer}
+code{color:#cbd5e1}
 </style></head><body>
-<h1>Local AI Studio <span class="hint">GPU 调度器 · 文生视频（960x544 / 73 帧 / 4 步 anyflow）</span></h1>
-<textarea id="prompt" placeholder="输入提示词，例如：cinematic wide shot, a red fox walking through a snowy pine forest at dawn, mist, warm rim light, film grain">cinematic wide shot, a red fox walking through a snowy pine forest at dawn, mist, warm rim light, shallow depth of field, film grain, 35mm</textarea>
-<div class="row">
-<label>尺寸 <select id="size"><option>960x544</option><option>768x432</option><option>640x384</option><option>320x192</option></select></label>
-<label>帧数 <input id="frames" type="number" value="73" min="1" max="600"></label>
-<label>步数 <input id="steps" type="number" value="4" min="1" max="100"></label>
-<label>音频 <select id="audio"><option value="generate">generate</option><option value="none">none</option></select></label>
-<label>种子 <input id="seed" type="number" value="-1"></label>
-</div>
-<button id="go">生成</button>
-<div id="status">就绪</div>
-<video id="player" controls playsinline></video>
+<header>
+  <h1>Local AI Studio<small>GPU 调度器 · 文生视频</small></h1>
+  <div id="health" class="pill">连接中…</div>
+</header>
+<main>
+  <section class="panel">
+    <h2>提示词</h2>
+    <textarea id="prompt">cinematic wide shot, a red fox walking through a snowy pine forest at dawn, mist, warm rim light, shallow depth of field, film grain, 35mm</textarea>
+
+    <label>视频时长（画质随长度下降，这是用户实测经验，不是官方保证）</label>
+    <div class="chips" id="dur">
+      <button class="chip rec" data-sec="8.7" aria-pressed="true">8.7 秒<em>推荐甜点</em></button>
+      <button class="chip risk" data-sec="11" aria-pressed="false">11 秒<em>轻微劣化</em></button>
+      <button class="chip" data-sec="15" aria-pressed="false" disabled>15 秒<em>不建议</em></button>
+      <button class="chip" data-sec="60" aria-pressed="false" disabled>60 秒<em>需分段生成</em></button>
+    </div>
+    <div class="note" id="durnote">8.7 秒是已知的甜点区间；11 秒开始出现轻微劣化；15 秒及以上单段不可用，1 分钟必须分镜分段合成。</div>
+
+    <label>画面方向</label>
+    <div class="chips" id="orient">
+      <button class="chip" data-o="landscape" aria-pressed="true">横屏</button>
+      <button class="chip" data-o="portrait" aria-pressed="false">竖屏</button>
+    </div>
+
+    <label>分辨率预设</label>
+    <div class="chips" id="presets"></div>
+
+    <label>自定义尺寸（宽 × 高，必须为 32 的倍数）</label>
+    <div class="row">
+      <input id="w" type="number" value="960" min="64" max="4096" step="32">
+      <span style="color:var(--muted)">×</span>
+      <input id="h" type="number" value="544" min="64" max="4096" step="32">
+    </div>
+    <div class="note" id="sizeNote">实际提交：960×544</div>
+
+    <label>音频</label>
+    <div class="row">
+      <select id="audio">
+        <option value="generate">自动生成音效（推荐）</option>
+        <option value="none">静音</option>
+      </select>
+      <input id="seed" type="number" value="-1" title="种子，-1 为随机" style="width:110px">
+    </div>
+
+    <button id="go" class="go">生成视频</button>
+    <details><summary>本次实际参数</summary><div id="plan" style="margin-top:8px"></div></details>
+  </section>
+
+  <section class="panel">
+    <h2>预览</h2>
+    <div class="stage" id="stage"><video id="player" controls playsinline></video></div>
+    <div class="status" id="status">就绪。选择时长与尺寸，然后点"生成视频"。</div>
+  </section>
+</main>
 <script>
 const CKPT="minimax_h3_fl2va_pruned_int8_convrot.safetensors";
 const LORA="anyflow2_h3_t2va_33b_4step_bf16.safetensors:1.0:fold";
+const LIMIT=1400*1400;
+const PRESETS={landscape:[["960x544","推荐"],["1280x720",""],["768x432","低显存"]],
+               portrait:[["544x960","推荐"],["720x1280",""],["432x768","低显存"]]};
 const $=id=>document.getElementById(id);
-async function tick(id){
-  const r=await fetch("/api/tasks/"+id); const d=await r.json();
-  if(!d.ok){ $("status").textContent="查询失败: "+d.error; return; }
-  const t=d.task; $("status").textContent="状态: "+t.state+"  rc="+(t.returncode??"")+(t.error?"\n错误: "+t.error:"");
-  if(["success","failed","cancelled","interrupted"].includes(t.state)){
-    $("go").disabled=false;
-    if(t.state==="success" && t.output_path){
-      const name=t.output_path.split(/[\\/]/).pop();
-      $("player").src="/files/"+encodeURIComponent(name);
-      $("status").textContent+="\n输出: "+t.output_path;
-    }
-    return;
+let sec=8.7, orient="landscape";
+function framesFor(s){const total=Math.round(s*24);const k=Math.max(1,Math.round((total-5)/17));return 17*k+5;}
+function setPressed(box,val,attr){[...box.children].forEach(b=>{if(b.getAttribute(attr)!==null)b.setAttribute("aria-pressed",String(b.getAttribute(attr)===val));});}
+function drawPresets(){
+  const box=$("presets"); box.innerHTML="";
+  for(const [size,tag] of PRESETS[orient]){
+    const b=document.createElement("button"); b.className="chip"; b.textContent=size;
+    if(tag) b.innerHTML=size+"<em>"+tag+"</em>";
+    b.onclick=()=>{const [w,h]=size.split("x").map(Number);$("w").value=w;$("h").value=h;validate();};
+    box.appendChild(b);
   }
+}
+function validate(){
+  const w=Number($("w").value), h=Number($("h").value);
+  const n=$("sizeNote"); let msg="", bad=false;
+  $("stage").classList.toggle("portrait", h>w);
+  if(!Number.isInteger(w)||!Number.isInteger(h)){msg="宽高必须是整数";bad=true;}
+  else if(w%32||h%32){msg="宽高必须是 32 的倍数（当前 "+w+"×"+h+"）";bad=true;}
+  else if(w<64||h<64||w>4096||h>4096){msg="宽高必须在 64..4096 之间";bad=true;}
+  else if(w*h>LIMIT){msg="面积超过 1400×1400 上限（"+w+"×"+h+"），8G 显存扛不住";bad=true;}
+  else if(w/h<1/3||w/h>3){msg="宽高比需在 1:3 到 3:1 之间";bad=true;}
+  if(bad){n.className="note bad";n.textContent=msg;$("go").disabled=true;return false;}
+  const f=framesFor(sec);
+  n.className="note";n.textContent="实际提交："+w+"×"+h+" · "+f+" 帧 · ≈"+(f/24).toFixed(2)+" 秒";
+  $("go").disabled=false;return {w,h,f};
+}
+$("dur").onclick=e=>{const b=e.target.closest("button[data-sec]");if(!b||b.disabled)return;
+  sec=Number(b.dataset.sec);setPressed($("dur"),String(sec),"data-sec");validate();};
+$("orient").onclick=e=>{const b=e.target.closest("button[data-o]");if(!b)return;
+  orient=b.dataset.o;setPressed($("orient"),orient,"data-o");drawPresets();};
+$("w").oninput=$("h").oninput=validate;
+async function health(){try{const r=await fetch("/health");const d=await r.json();
+  $("health").textContent=d.ok?"服务在线":"异常";$("health").className="pill "+(d.ok?"ok":"warn");}
+  catch(e){$("health").textContent="离线";$("health").className="pill warn";}}
+async function tick(id){
+  try{
+    const d=await (await fetch("/api/tasks/"+id)).json();
+    if(!d.ok){$("status").className="status err";$("status").textContent="查询失败："+d.error;return;}
+    const t=d.task;
+    $("status").className="status";$("status").textContent="状态："+t.state+(t.returncode!=null?"  退出码："+t.returncode:"")+(t.error?"\\n"+t.error:"");
+    if(["success","failed","cancelled","interrupted"].includes(t.state)){
+      $("go").disabled=false;
+      if(t.state==="success"&&t.output_path){
+        const name=t.output_path.split(/[\\\\/]/).pop();
+        $("player").src="/files/"+encodeURIComponent(name);
+        $("status").textContent+="\\n输出："+t.output_path;
+      }
+      return;
+    }
+  }catch(e){}
   setTimeout(()=>tick(id),1500);
 }
 $("go").onclick=async()=>{
-  $("go").disabled=true; $("player").removeAttribute("src"); $("player").load();
-  const body={operation:"render",params:{
-    checkpoint:CKPT, lora:LORA, sampler:"euler", cfg:1.0, shift:"12/3",
-    steps:parseInt($("steps").value), spark:"on", size:$("size").value,
-    frames:parseInt($("frames").value), seed:parseInt($("seed").value),
-    audio:$("audio").value, vram:"8gb", prompt:$("prompt").value}};
-  const r=await fetch("/api/tasks",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-  const d=await r.json();
-  if(!d.ok){ $("status").textContent="提交被拒: "+d.error; $("go").disabled=false; return; }
-  $("status").textContent="已排队: "+d.attempt_id;
-  tick(d.attempt_id);
+  if(!validate())return;
+  $("go").disabled=true;$("player").removeAttribute("src");$("player").load();
+  const w=Number($("w").value),h=Number($("h").value);
+  const body={operation:"render",params:{checkpoint:CKPT,lora:LORA,sampler:"euler",cfg:1.0,
+    shift:"12/3",steps:4,spark:"on",size:w+"x"+h,seconds:sec,seed:Number($("seed").value),
+    audio:$("audio").value,vram:"8gb",prompt:$("prompt").value}};
+  try{
+    const d=await (await fetch("/api/tasks",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
+    if(!d.ok){$("status").className="status err";$("status").textContent="提交被拒："+d.error;$("go").disabled=false;return;}
+    const p=d.plan||{};
+    $("plan").innerHTML="<code>"+JSON.stringify(p)+"</code>";
+    $("status").textContent="已排队："+d.attempt_id+(p.frames?"\\n实际参数："+p.width+"×"+p.height+" · "+p.frames+" 帧 · ≈"+p.duration_s+" 秒":"");
+    tick(d.attempt_id);
+  }catch(e){$("status").className="status err";$("status").textContent="提交失败："+e;$("go").disabled=false;}
 };
+setPressed($("dur"),String(sec),"data-sec");
+drawPresets();validate();health();setInterval(health,5000);
 </script></body></html>"""
+
 
 class Handler(BaseHTTPRequestHandler):
     scheduler: Scheduler
@@ -1060,16 +1182,49 @@ class Handler(BaseHTTPRequestHandler):
         return self._send({"ok": False, "error": "not found"}, 404)
 
 
+def _open_browser_when_ready(host: str, port: int, timeout: float = 12.0) -> None:
+    """Open the UI only after OUR service answers /health on that port."""
+    import webbrowser
+    url = f"http://{host}:{port}/"
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(f"http://{host}:{port}/health",
+                                        timeout=1.0) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            if data.get("service") == "gpu-scheduler":
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass          # a browser failure must never stop the service
+                return
+        except Exception:
+            pass
+        time.sleep(0.2)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Local GPU inference scheduler")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--db", default=str(Path(PROJECT_ROOT) / "ui" / "scheduler" / "scheduler.db"))
+    ap.add_argument("--no-browser", action="store_true",
+                    help="do not open the UI in the default browser")
     args = ap.parse_args(argv)
 
     sched = Scheduler(args.db, args.port)
     handler = type("BoundHandler", (Handler,), {"scheduler": sched})
-    server = ThreadingHTTPServer((HOST, args.port), handler)
+    try:
+        server = ThreadingHTTPServer((HOST, args.port), handler)
+    except OSError as exc:
+        print(f"[scheduler] cannot bind {HOST}:{args.port} ({exc}). "
+              f"Another program owns this port; not opening a browser.",
+              file=sys.stderr)
+        sched.store.close()
+        return 2
     sched.start()
+    if not args.no_browser:
+        threading.Thread(target=_open_browser_when_ready, args=(HOST, args.port),
+                         name="open-ui", daemon=True).start()
     print(f"[scheduler] {HOST}:{args.port}  db={args.db}")
     print(f"[scheduler] {json.dumps(sched.state(), ensure_ascii=False)}")
     try:
