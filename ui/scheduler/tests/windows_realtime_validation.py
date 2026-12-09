@@ -125,6 +125,10 @@ def w2_holder_death_cleanup():
         line = hp.stdout.readline().decode("utf-8", "replace").strip()
         child_pid = int(line.split("child=")[1]) if "child=" in line else None
         time.sleep(1.0)
+        # Read the heartbeat immediately before the kill: the child writes every
+        # 0.2s, so a write can legitimately land while taskkill is starting up.
+        # Growth during that window is NOT a custody failure; what matters is
+        # that the file freezes after the holder dies and the child is gone.
         before = os.path.getsize(mark) if os.path.exists(mark) else 0
         # Abruptly kill the holder (simulates scheduler crash)
         subprocess.run(["taskkill", "/F", "/PID", str(hp.pid)],
@@ -134,10 +138,13 @@ def w2_holder_death_cleanup():
         mid = os.path.getsize(mark) if os.path.exists(mark) else 0
         time.sleep(0.8)
         after = os.path.getsize(mark) if os.path.exists(mark) else 0
-        ok = before > 0 and after == mid and mid == before and not _pid_alive(child_pid)
+        frozen = (after == mid)
+        child_alive = _pid_alive(child_pid)
+        ok = before > 0 and frozen and not child_alive
         rec("W2 kernel cleanup on holder death (crash recovery)", ok,
-            f"holder killed abruptly; child={child_pid} alive={_pid_alive(child_pid)} "
-            f"heartbeat {before}->{mid}->{after}")
+            f"holder killed abruptly; child={child_pid} alive={child_alive} "
+            f"heartbeat {before}->{mid}->{after} (mid==after={frozen}; a write "
+            f"during taskkill latency is tolerated, freezing is not)")
         # ensure no stray child
         if child_pid and _pid_alive(child_pid):
             subprocess.run(["taskkill", "/F", "/PID", str(child_pid)],
@@ -158,12 +165,97 @@ def w3_identity_stability():
 
 
 def w4_sandbox_limitation_note():
-    """Record honestly: suspended-resume APIs are restricted in this sandbox."""
+    """Record honestly which proxy APIs are restricted, and what replaced them."""
     tid = jo._main_thread_id(os.getpid())
-    # This is informational; on a normal desktop this returns a tid.
-    rec("W4 suspend/resume API availability note", True,
-        f"Toolhelp thread-enum on this host returned tid={tid} "
-        f"(known restricted in sandbox; strict_suspend mode NOT validated here)")
+    # Informational only. The production strict path no longer uses Toolhelp at
+    # all: CreateProcessW returns the primary thread handle directly, so the
+    # restricted thread-enumeration API is irrelevant to custody (see W5).
+    rec("W4 Toolhelp thread-enum availability note (legacy helper)", True,
+        f"Toolhelp thread-enum on this host returned tid={tid} (restricted). "
+        f"start() does NOT use it: the strict path takes hThread from "
+        f"CreateProcessW (validated by W5 / T-R3-1).")
+
+
+class _SpyK32:
+    """Delegating proxy so the test can observe Win32 calls without faking them."""
+
+    def __init__(self, real, overrides):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_ov", overrides)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        ov = object.__getattribute__(self, "_ov")
+        if name in ov:
+            return ov[name]
+        return getattr(object.__getattribute__(self, "_real"), name)
+
+
+def w5_strict_custody_end_to_end():
+    """Real OS: CreateProcessW(SUSPENDED) -> assign -> ResumeThread -> kill.
+
+    This is the R3 claim, measured on the real kernel with a real child:
+      * at AssignProcessToJobObject the child must not have executed (no marker)
+      * at ResumeThread it still must not have executed
+      * output appears only after the resume
+      * cancel() returns a fully confirmed TerminationReport
+    """
+    with tempfile.TemporaryDirectory() as td:
+        mark = os.path.join(td, "marker.txt")
+        code = (
+            "import sys,time\n"
+            f"open(r'{mark}','a').write('x')\n"
+            "print('MARK_WRITTEN',flush=True)\n"
+            "time.sleep(5)\n"
+        )
+        real_k32 = jo.k32
+        spy = {"marker_at_assign": None, "marker_at_resume": None,
+               "assign_calls": 0, "resume_calls": 0}
+
+        def assign_hook(h_job, h_proc):
+            spy["assign_calls"] += 1
+            spy["marker_at_assign"] = os.path.exists(mark)
+            return real_k32.AssignProcessToJobObject(h_job, h_proc)
+
+        def resume_hook(h_thread):
+            spy["resume_calls"] += 1
+            spy["marker_at_resume"] = os.path.exists(mark)
+            return real_k32.ResumeThread(h_thread)
+
+        jo.k32 = _SpyK32(real_k32, {"AssignProcessToJobObject": assign_hook,
+                                    "ResumeThread": resume_hook})
+        jp = None
+        try:
+            jp = jo.JobProcess([sys.executable, "-c", code], cwd=str(UI),
+                               env=os.environ.copy(),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            jp.start()
+            line = jp.proc.stdout.readline().decode("utf-8", "replace").strip()
+            marker_after_resume = os.path.exists(mark)
+            rep = jp.cancel(timeout_s=6)
+            time.sleep(0.3)
+            size1 = os.path.getsize(mark) if os.path.exists(mark) else 0
+            time.sleep(0.4)
+            size2 = os.path.getsize(mark) if os.path.exists(mark) else 0
+            ok = (jp.custody_ok
+                  and spy["marker_at_assign"] is False
+                  and spy["marker_at_resume"] is False
+                  and marker_after_resume
+                  and line == "MARK_WRITTEN"
+                  and rep.confirmed and all(rep.checks.values())
+                  and size1 == size2)
+            rec("W5 strict custody: suspended at assign, runs only after resume, "
+                "termination confirmed", ok,
+                f"assign_calls={spy['assign_calls']} resume_calls={spy['resume_calls']} "
+                f"marker@assign={spy['marker_at_assign']} "
+                f"marker@resume={spy['marker_at_resume']} "
+                f"marker_after_resume={marker_after_resume} first_line={line!r} "
+                f"report=[{rep.summary()}] checks={rep.checks}")
+        finally:
+            jo.k32 = real_k32
+            if jp is not None:
+                jp.close()
 
 
 def main():
@@ -171,7 +263,7 @@ def main():
     print("WINDOWS REALTIME VALIDATION (real OS, real processes, NO Tela)")
     print("=" * 72)
     for fn in [w1_real_tree_kill, w2_holder_death_cleanup, w3_identity_stability,
-               w4_sandbox_limitation_note]:
+               w4_sandbox_limitation_note, w5_strict_custody_end_to_end]:
         try:
             fn()
         except Exception as exc:
