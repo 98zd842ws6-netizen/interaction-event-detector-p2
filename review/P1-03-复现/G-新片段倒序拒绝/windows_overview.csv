@@ -1,0 +1,2 @@
+windowIndex,startRequested,endRequested,expectedFrames,okFramesTotal,coverageOverall,groupCount,multiPairWindow
+0,0.000,0.750,3,3,1.000,2,false

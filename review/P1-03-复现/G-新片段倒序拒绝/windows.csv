@@ -1,0 +1,3 @@
+windowIndex,pairKey,startRequested,endRequested,windowSeconds,windowExpectedFrames,pairFrames,pairCoverage,dataInsufficient
+0,1-2,0.000,0.750,1.0,3,3,1.000,false
+1,1-3,0.000,0.750,1.0,3,3,1.000,false
