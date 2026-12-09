@@ -115,3 +115,41 @@ E1 落盘 → 关 G 的 Job 源句柄（及 proc/pipe 源）→ 关 S 的副本 
 | `release_job` 分流 | §8.1 |
 | 失败关闭 F-06/F-07/F-25 | §12 |
 | 测试 T-R3-31..35 | §14 |
+
+---
+
+## 八、本轮（E1 全文一致性）改动
+
+### 8.1 §8.4 的 E1 证据表
+
+原件只有"终止返回值、逐 PID 分类、ActiveProcesses==0、unknown==0、哈希链"，没有区分路径。现改为：
+
+- `E1 ledger_cleanup_complete`（**`path` 必填**）：两路径都要求 C1–C4；`path="natural_exit"` 记 `terminate_job_called=false`、`terminate_result=null`、不要求 Terminate 返回；`path="terminated"` 记 `terminate_job_called=true`、`terminate_result=true`、`terminate_error`、`terminate_attempts`、`terminate_elapsed_s`；共同字段含 `guardian_pid`、`boot_id`、`at`、`prev_hash`、`hash`。
+- `scheduler_observed` 行保持不变（不是 E1）。
+
+### 8.2 §13 Q1
+
+重写为三条：E1 必须带路径标识；自然退出不要求 Terminate 返回；异常终止必须返回 TRUE。并明确两路径都要 C1–C4 与完整身份核验（含 `unknown_count==0`）。
+
+### 8.3 §8.3.1 增补 C4 的 `not_applicable`
+
+"从未创建过子进程"（有 `job_created`、无 `spawn_intent`）时 C4 可记 `not_applicable`，但 C1–C3 仍须全真，且 `path` 只能是 `terminated`（空 Job 的终止调用必须返回 TRUE）；`spawn_intent` 存在时不得用 `not_applicable`。
+
+### 8.4 全文扫描结果（`E1` / `cleanup_complete` / `TerminateJobObject`）
+
+发现并修正 6 处"把异常终止条件套到自然退出"或反向的描述：
+
+| 位置 | 原文问题 | 修正 |
+| --- | --- | --- |
+| §1.2 步骤 3-4 | "调度者对每个 Job 执行 TerminateJobObject…写 cleanup_complete" 未区分路径 | 标注为异常终止路径（§8.3.3），E1 写 `path="terminated"` |
+| §6 进程树策略表 | "子进程退出但孙进程残留 → TerminateJobObject → 判 failed" 未说明不得写 natural_exit E1 | 补"不得写 `path="natural_exit"` 的 E1，转 §8.3.3" |
+| §8.7 两行 | "运行中（正常渲染）…守护者终止…⇒ NORMAL" 把自然退出写成终止 | 改为自然退出且 C1–C4 ⇒ `path="natural_exit"`（不调 Terminate）；有残留 → §8.3.3 |
+| §9.2 serve_stop | 引用"§7.2 的三项 + TerminateJobObject 返回值"（§7.2 是正常退出） | 改为走 §8.3.3，写 `path="terminated"` 的 E1 后才清 owner |
+| §11 账本类型 | 仍写 `handoff`（上一轮已拆成 `handoff_ready`/`handoff_ack`） | 改为 `handoff_ready` → `handoff_ack` |
+| §14 T-R3-20 / T-D4-2 / W8 | 写 `cleanup_complete(no_child)` 等未带 path | 补 `path="terminated"`（空 Job 场景 C4=`not_applicable`） |
+
+扫描结论：修正后，全文没有任何"自然退出要求 Terminate 返回 TRUE"或"异常终止不记录 Terminate 结果"的表述；`TerminateJobObject` 的每一处出现都能对应到 §8.3.2（明确不调用）或 §8.3.3（必须调用）之一。
+
+### 8.5 未实现 / 未实测（沿用）
+
+E1 字段落库、C4 的 `not_applicable` 分支、空 Job 上 Terminate 返回 TRUE 的行为、两条自然退出路径、顺序断言——全部仅设计。
