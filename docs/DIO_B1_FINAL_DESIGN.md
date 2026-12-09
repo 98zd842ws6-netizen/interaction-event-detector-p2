@@ -18,9 +18,21 @@ C师 要求优先修订 5 项；本版逐条落实（细节见括号章节）：
 | --- | --- | --- |
 | **D2** | 真实可继承句柄能力探测 | 探测改为：建临时 Job → `CreatePipe` 得到**真实可继承写端** → 属性列表 → **真调** `JOB_LIST`（真实 Job 句柄）→ **真调** `HANDLE_LIST`（真实管道句柄）→ 逐调用记录 ret/`GetLastError` → `finally` 删除属性列表并关闭全部句柄；假句柄数组不再被接受为证据。负向对照（不可继承句柄）只作诊断、不作门禁。（§5.3、§5.4） |
 | **D4-A** | Guardian 单独崩溃的处理 | 新增「守护者丢失」全流程：检测（只认进程句柄 signaled）→ 空闲/运行中两类处置 → 10s 内重启并 `readopt_job`（重新 `DuplicateHandle` + 重新 `attach_child` + 立即快照）→ 失败则调度器就地确认式终止并写 `scheduler_observed` 证据，在守护者恢复前不接新任务；调度器在同一窗口再崩 ⇒ BLOCKED。（§8.5） |
-| **D4-B** | 取消无证据的人工强制恢复 | **删除 `--recovery-ack`**；`BLOCKED` 只有两个机械出口：`E1` 守护者观测到的 `cleanup_complete`、`E2` `boot_epoch` 变化（重启）。禁止用删账本/改 DB/`taskkill`/时间流逝/命令行声明来解锁。（§8.4、§8.6） |
+| **D4-B** | 取消无证据的人工强制恢复 | **删除 `--recovery-ack`**；`BLOCKED` 只有两个机械出口：`E1` 守护者观测到的 `cleanup_complete`、`E2` 可证明的启动纪元变化（重启）。禁止用删账本/改 DB/`taskkill`/时间流逝/命令行声明来解锁。（§8.4、§8.6） |
 | **D4-C** | 完整孙进程身份与退出确认 | `known_set`：创建时 `attach_child` + 运行期每 1s `snapshot_processes` + 终止前一次快照；清理时对 `known_set ∪ 当前 PID 列表` 逐项用 `(pid, creation_time)` 校验，区分 `gone` / `live` / `pid_reused`，并如实记录 `exit:"gone|unknown"`（不伪造退出码）。（§8.3） |
-| **D4-D** | Guardian 命名管道等待机制 | 明确线程模型（1 个阻塞读线程 + 主线程 `WaitForMultipleObjects([hScheduler,hStop],250ms)` + 命令队列）、管道创建参数、断连≠死亡、`PeekNamedPipe` 1s 可中断读、写锁、重连与关闭顺序、超时表；选择同步 I/O 的理由与代价。（§8.2） |
+| **D4-D** | Guardian 命名管道等待机制 | 明确线程模型（读线程 + 主线程 `WaitForMultipleObjects([hScheduler, hStopEvent], 250ms)` + 命令队列）、overlapped I/O 与 `CancelIoEx` 取消、断连≠死亡、半帧累积、重连与关闭顺序、读线程卡死时 fail closed；选择同步 I/O 的旧方案已被 R6 推翻。（§8.2） |
+
+### 0.1b 第三轮审查（R4–R8）后的修订
+
+C师 第三轮指出 5 处不一致/缺陷，本版逐条落实：
+
+| 编号 | 问题 | 本版做法 | 章节 |
+| --- | --- | --- | --- |
+| **R4** | D2 探测的 `HANDLE_LIST` 只有 `[pw]`，生产是 `[w, nul]`，两者不一致 | 探测同时创建真实可继承管道写端**和真实可继承 NUL 句柄**，用 2 元素数组调 `HANDLE_LIST`（`JOB_LIST` 用真实 Job 句柄），组合与生产逐位一致；`finally` 关闭两个句柄 + 管道读端 + 属性列表 + 临时 Job；负向对照保留但只作诊断 | §5.3 |
+| **R5** | `OpenProcess` 失败一律记 `gone` | 改为四分类：`gone`（仅 `ERROR_INVALID_PARAMETER(87)` 或已确认退出）/ `pid_reused`（creation_time 不同）/ `live` / `unknown`（`ERROR_ACCESS_DENIED`、其他错误、`GetProcessTimes` 失败）；**任一项 unknown ⇒ 不得产出 `E1`**，fail closed；证据结构逐项记录 `result/exit/error` | §8.3 |
+| **R6** | 同步 `ReadFile` 无法被 `PeekNamedPipe` 打断 | 改为 **overlapped I/O**（方案 A）：连接/读/写各自 `OVERLAPPED + 事件`，`CancelIoEx` 取消；明确连接阻塞与读阻塞的停止路径、`hStopEvent` 关闭顺序、半帧处理（累积拼帧）、断连重听、读线程卡死时的 fail closed（降级 + 不关句柄）；**删掉"Peek 可打断"的错误描述** | §8.2 |
+| **R7** | `scheduler_observed` 被当成 `E1` | `E1` 只认 `guardian_observed`；`scheduler_observed` 仅审计、不解锁；自查后进 **`VERIFY_PENDING`** 并**保留 Job 句柄**，等新守护者 `readopt_job` 独立复核后才写 `guardian_observed` 并关句柄；复核不成 ⇒ `BLOCKED` | §8.4、§8.5、§8.6、§8.7 |
+| **R8** | `UTC − GetTickCount64` 会被系统改时间误判 | 弃用墙钟：主层用 `NtQuerySystemInformation(SystemBootEnvironmentInformation)` 的 `BootIdentifier` 比对，备层用 `GetTickCount64` 单调回落（当前 < 上次 − 60s 才可证明重启）；两者都不可用 ⇒ 不自动解锁；改时间不得触发 `E2` | §8.4 |
 
 ### 0.2 D1–D6 总览
 
@@ -35,8 +47,8 @@ C师 要求优先修订 5 项；本版逐条落实（细节见括号章节）：
 
 **四个必答问题（详见 §13）**：
 
-1. **是否已解决「调度器崩溃后旧进程树无法确认」？** 设计上已解决：守护进程持有 Job 句柄 + 崩溃后主动终止并写证据链；但**实现与实机验证尚未进行**，因此当前不宣称已解决。
-2. **守护进程也崩了怎么办？** 分两种：守护者单独崩、调度器还活 → 重启守护者并 `readopt_job`（§8.5）；两者都崩 → 句柄全部关闭，内核按 `KILL_ON_JOB_CLOSE` 杀树【实测：最后一个句柄关闭才触发】，但**没有观测证据** ⇒ **`BLOCKED`**，只有重启机器（`boot_epoch` 变化）能自动解锁，不接受人工声明。
+1. **是否已解决「调度器崩溃后旧进程树无法确认」？** 设计上已解决：守护进程持有 Job 句柄 + 崩溃后主动终止并写 `guardian_observed` 证据链；但**实现与实机验证尚未进行**，因此当前不宣称已解决。
+2. **守护进程也崩了怎么办？** 分两种：守护者单独崩、调度器还活 → 重启守护者并 `readopt_job`（§8.5），失败则进 `VERIFY_PENDING` 等独立复核；两者都崩 → 句柄全部关闭，内核按 `KILL_ON_JOB_CLOSE` 杀树【实测：最后一个句柄关闭才触发】，但**没有观测证据** ⇒ **`BLOCKED`**，只有可证明的启动纪元变化（重启）能自动解锁，不接受人工声明。
 3. **是否仍存在生产路径绕过 JobList？** 设计上不存在：生产路径只有 JobList 一条；`suspended_assign` / `Popen` 两条降级为测试专用且被源码级断言禁止；JobList 不可用即拒绝 GPU 任务。
 4. **是否存在「未确认进程树退出就释放 GPU 槽」的路径？** 设计上不存在：`_release_slot()` 是唯一释放入口，且要求完整确认；正常退出、取消、超时、serve_stop、崩溃恢复五条路径全部收敛到它。
 
@@ -304,27 +316,35 @@ setup（每一步都记录 ret / GetLastError / 耗时；任一步失败即记�
  3  QueryInformationJobObject(probe_job, ExtendedLimit) → 断言 LimitFlags == 0x2000
  4  CreatePipe(&pr, &pw, &sa_inherit)                     ← 真实、可继承的写端 pw
  5  SetHandleInformation(pr, HANDLE_FLAG_INHERIT, 0)      ← 读端不可继承
- 6  InitializeProcThreadAttributeList(NULL, 2, 0, &size)  ← 期望 FALSE + err=122
- 7  InitializeProcThreadAttributeList(buf, 2, 0, &size)
- 8  UpdateProcThreadAttribute(buf, 0, JOB_LIST, &probe_job, sizeof(HANDLE))     ← 真调
- 9  UpdateProcThreadAttribute(buf, 0, HANDLE_LIST, &pw, sizeof(HANDLE))         ← 真调，真实句柄
-10  （诊断用，非门禁）GetHandleInformation(pw) 确认 HANDLE_FLAG_INHERIT 已置位
+ 6  probe_nul = CreateFileW(L"NUL", GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE, &sa_inherit, OPEN_EXISTING, 0, NULL)
+                                                          ← 真实、可继承的 stdin 句柄
+ 7  InitializeProcThreadAttributeList(NULL, 2, 0, &size)  ← 期望 FALSE + err=122
+ 8  InitializeProcThreadAttributeList(buf, 2, 0, &size)
+ 9  handles = (HANDLE[2])(pw, probe_nul)                  ← 与生产完全相同的组合 [w, nul]
+10  UpdateProcThreadAttribute(buf, 0, JOB_LIST,    &probe_job, sizeof(HANDLE))       ← 真调
+11  UpdateProcThreadAttribute(buf, 0, HANDLE_LIST, &handles,   2*sizeof(HANDLE))    ← 真调，两个真实句柄
+12  （诊断用，非门禁）GetHandleInformation(pw, …) 与 GetHandleInformation(probe_nul, …)
+        确认 HANDLE_FLAG_INHERIT 均已置位
 cleanup（finally，任何路径都执行）
  A  DeleteProcThreadAttributeList(buf)
- B  CloseHandle(pw) ; CloseHandle(pr)
- C  CloseHandle(probe_job)
+ B  CloseHandle(probe_nul)
+ C  CloseHandle(pw) ; CloseHandle(pr)
+ D  CloseHandle(probe_job)
 ```
 
-- **为什么必须用真实句柄**：`HANDLE_LIST` 的价值就在于"列表里的句柄必须是真实、可继承的"；探测必须复刻生产形态（1 个 Job 句柄 + 1 个可继承管道句柄），否则探测成功与生产成功之间没有因果关系。
+- **R4：探测的句柄组合必须与生产逐位一致**。生产 `HANDLE_LIST` 是 `[w, nul]`（§5.1 步骤 10、§5.2 表），探测就用 `[pw, probe_nul]` 两个真实句柄；探测只放 `[pw]` 是**错的**——它证明了"单个句柄能用"，却没证明"生产的两句柄组合能用"，而 `HANDLE_LIST` 的入参是一个数组整体（`cbSize` 与元素个数都参与校验），组合不一致时探测成功与生产成功之间没有因果关系。
+- **NUL 句柄必须真实创建**：`CreateFileW("NUL", GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, &sa_inherit, OPEN_EXISTING, 0, NULL)`，且 `sa_inherit.bInheritHandle = TRUE`；不得用 `INVALID_HANDLE_VALUE`、`NULL` 或伪造常量代替（那正是上一版被否掉的"假句柄"做法）。
+- **探测与生产唯一允许的差异**：`lpApplicationName`/命令行（探测不创建进程）。除此之外，Job 限制位、属性顺序、HANDLE_LIST 元素与顺序 `[写端, NUL读端]`、创建标志位，必须完全一致。
 - **不创建进程**：探测只用属性列表与 Job 对象；`CreateProcessW` 不属于探测（它的成功由每次创建时的 `spawn_ok` 单独证明，见 §5.4）。
-- **清理必须可验证**：探测函数返回前，`pr/pw/probe_job` 必须已关闭、属性列表已删除；若清理抛异常，按探测失败处理（不吞）。
+- **清理必须可验证**：探测函数返回前，`probe_nul/pw/pr/probe_job` 必须已关闭、属性列表已删除；若清理抛异常，按探测失败处理（不吞）。
 - **负向对照（诊断项，不作门禁）**：用**不可继承**的句柄调 `HANDLE_LIST`，记录返回码（通常 `ERROR_INVALID_PARAMETER(87)`，但不同 Windows 版本可能不同）。该结果只写进 `custody_probe.negative_control` 供诊断，**不影响** `probe_ok`；因为把它当门禁会引入未知的平台差异。
 - **重复探测**：`--probe` 子命令可随时只读重跑（无副作用），用于排障；启动时必跑一次。
-- **结果判定**：步骤 1-9 全部成功且 cleanup 无异常 ⇒ `custody_mode="joblist"`、`probe_ok=true`。
+- **结果判定**：步骤 1-11 全部成功且 cleanup 无异常 ⇒ `custody_mode="joblist"`、`probe_ok=true`。
 - **失败判定**：任一失败 ⇒ `custody_mode="unsupported"`，写 `joblist_unsupported{failed_at, api, ret, last_error}` 事件，**拒绝一切 GPU 任务**（`submit` 直接返回错误、不入队、不写 DB、不创建进程）；`/health`、`/api/state`、`/api/operations` 仍可用。**不自动回退** `Popen→Assign`，**不自动回退** `CREATE_SUSPENDED→Assign`。
 - **探测 ≠ 生产**：探测只决定"是否接活"，**不代替**每次创建的检查。每次创建仍须完整重做 §5.1 的步骤 7-14，且每个调用的返回值单独判断；`plan_ok`（探测）与 `spawn_ok`（本次创建）是两个独立事实（§5.4）。
 
-> 证据分级：`HANDLE_LIST` 语义、属性列表生命周期属【文档】；真实句柄探测本身尚未在本机跑过（本轮不允许写代码）⇒【未验证】，由 T-D2-1..T-D2-4 与 W6 覆盖。上一轮只验证过"属性列表 + 两个属性 + 真实句柄"能在 `CreateProcessW` 里工作【实测】，但那不是启动探测形态。
+> 证据分级：`HANDLE_LIST` 语义、属性列表生命周期、`PIPE`/`NUL` 句柄可继承性属【文档】；"真实句柄 + `[w, nul]` 两元素组合"的启动探测形态尚未在本机跑过（本轮仍只允许改文档）⇒【未验证】，由 T-D2-1..T-D2-5 与 W6 覆盖。上一轮只单独验证过"属性列表 + 两个属性 + 单个真实句柄"能在 `CreateProcessW` 里工作【实测】，既不是探测形态，也不是两句柄组合。
 
 
 ### 5.4 四个必须分开的证据位（D2）
@@ -427,13 +447,14 @@ PRAGMA user_version = 2;
 | `NORMAL` | 无活动残留，或每条活动记录都有 `E1`/`E2` 证据 | 允许 |
 | `RECOVERING` | 守护者存活、正在清理旧 Job；或守护者刚重启正在 `readopt_job` | **拒绝**（等待，有超时） |
 | `BLOCKED` | 缺证据且无自动路径（唯一出口见 §8.4/§8.6） | **拒绝**（持久，重启才可能自动解除） |
+| `VERIFY_PENDING` | 调度器已自查清理，等守护者 `readopt_job` 独立复核（R7） | **拒绝**（等复核；复核失败转 `BLOCKED`） |
 
 附加字段（`/api/state`）：
 
 | 字段 | 取值 | 说明 |
 | --- | --- | --- |
-| `recovery_evidence` | `ledger_cleanup_complete` / `boot_epoch_reset` / `""` | 最近一次恢复用的证据类型 |
-| `evidence_quality` | `guardian_observed` / `scheduler_observed` / `boot_epoch_reset` / `""` | 见 §8.4 证据分级 |
+| `recovery_evidence` | `ledger_cleanup_complete` / `boot_reset` / `""` | 最近一次恢复用的证据类型 |
+| `evidence_quality` | `guardian_observed` / `boot_reset` / `""`（`scheduler_observed` 只进审计，不写这里） | 见 §8.4 证据分级 |
 | `guardian_lost` | `true/false` | 守护者丢失（§8.5）：为 true 时**一律不接新 GPU 任务** |
 | `blocked_reason` | 文本 | 缺哪类证据 / 哪个 attempt 卡住 |
 
@@ -449,7 +470,7 @@ PRAGMA user_version = 2;
 
 | 命令 | 发起 | 参数 | 守护者行为 | 响应 |
 | --- | --- | --- | --- | --- |
-| `hello` | 调度器 | `scheduler_pid`, `creation_time`, `epoch`, `version`, `boot_epoch` | 记录调度器身份；`OpenProcess(SYNCHRONIZE, scheduler_pid)` 存为 `hScheduler`；比对 `boot_epoch` 与账本 | `{ok, ledger_tail, guardian_pid, boot_epoch, protocol}` |
+| `hello` | 调度器 | `scheduler_pid`, `creation_time`, `epoch`, `version`, `boot_id`, `uptime` | 记录调度器身份；`OpenProcess(SYNCHRONIZE, scheduler_pid)` 存为 `hScheduler`；比对 `boot_id` 与账本 | `{ok, ledger_tail, guardian_pid, boot_id, uptime, protocol}` |
 | `adopt_job` | 调度器 | `attempt_id`, `job_handle`(数值), `job_token` | `OpenProcess(PROCESS_DUP_HANDLE, scheduler_pid)` → `DuplicateHandle` 到自身 → 账本 `adopt_job{token, adopted_at, job_limit_flags}` → fsync | `{ok, adopted:true, evidence_seq}` |
 | `attach_child` | 调度器 | `attempt_id`, `pid`, `creation_time` | 记录直系子进程身份；并入 `known_set` | `{ok}` |
 | `snapshot_processes` | 调度器 | `attempt_id`, `pids:[{pid, creation_time}]` | 合并进该 attempt 的 `known_set`（见 §8.3），账本 `process_snapshot`（仅在集合变化时写） | `{ok, known_count}` |
@@ -462,46 +483,62 @@ PRAGMA user_version = 2;
 
 超时：单条命令 5s；失败/断连 → 调度器 fail closed（该次创建直接失败，绝不"先跑再说"）。
 
-### 8.2 判活与命名管道等待机制（D4-D）
+### 8.2 判活与命名管道等待机制（D4-D / R6：改为 overlapped I/O）
 
-**线程模型（守护者侧）**
+> **上一版是错的**：上一版写"`PeekNamedPipe` 每 1s 检查一次，以便 `hStopEvent` 能在 1s 内打断"。`PeekNamedPipe` 只能查询"当前有多少字节可读"，**无法中断已经进入阻塞状态的同步 `ReadFile`**；同理，同步 `ConnectNamedPipe` 一旦阻塞也没有可中断点。因此本版按 R6 的方案 A 改为 **overlapped I/O**（每个挂起操作都有自己的事件与 `CancelIoEx` 取消路径）。
 
-- 主线程：`WaitForMultipleObjects([hScheduler, hStopEvent], FALSE, 250ms)` 循环；每轮 `while queue:` 取命令处理；每 250ms 检查 `cleanup_retry` 队列。
-- 读线程（每连接一个，daemon）：阻塞 `ReadFile` 收帧 → 放入线程安全 `queue.Queue`；只做"收 + 拆帧 + 入队"，不做业务。
-- 写：由主线程在**同一连接的锁**内写响应，避免读线程与主线程交叉写坏帧。
+**线程与句柄模型**
 
-**为什么不用 overlapped I/O**：本方案只需要"一连接、低消息量"，同步 `ReadFile` + 读线程已经足够；用 overlapped 会引入 IOCP/事件与取消语义的复杂度，反而更难证明"不会漏看进程退出"。代价是每个连接一个阻塞线程——但只有 1 个调度器连接，可接受。【设计推断】
+| 角色 | 内容 |
+| --- | --- |
+| 管道句柄 | `CreateNamedPipeW(..., PIPE_ACCESS_DUPLEX \| FILE_FLAG_OVERLAPPED, ...)`；所有 I/O 必须带 `OVERLAPPED` |
+| 每个挂起操作 | 一个手动重置事件（`CreateEventW(NULL, TRUE, FALSE, NULL)`）：`hConnectEvent` / `hReadEvent` / `hWriteEvent` |
+| 读线程 | 每连接 1 个：`ConnectNamedPipe` → 循环 `ReadFile`；只负责"收字节 + 拼帧 + 入队"，不做业务 |
+| 主线程 | `WaitForMultipleObjects([hScheduler, hStopEvent], FALSE, 250ms)` + 消费命令队列 + 处理 `cleanup_retry` |
+| 写 | 主线程在连接锁内做 overlapped `WriteFile` + 等 `hWriteEvent`（5s 超时） |
 
-**管道创建与连接**
+**停止语义（R6 要求逐项回答）**
+
+| 问题 | 机制 |
+| --- | --- |
+| `ConnectNamedPipe` 阻塞时如何停止 | `ConnectNamedPipe(hPipe,&ov)` 返回 FALSE 且 `GetLastError()==ERROR_IO_PENDING(997)`；读线程用 `WaitForMultipleObjects([hConnectEvent, hStopEvent], 250ms)`；收到 stop ⇒ `CancelIoEx(hPipe,&ov)` ⇒ `GetOverlappedResult(...,TRUE)` 期望 FALSE + `ERROR_OPERATION_ABORTED(995)` |
+| `ReadFile` 阻塞时如何停止 | 同上：`ReadFile` 返回 `ERROR_IO_PENDING` 后等 `[hReadEvent, hStopEvent]`；收到 stop ⇒ `CancelIoEx(hPipe,&ovRead)` ⇒ `GetOverlappedResult` 收尾；**不存在"靠 Peek 打断"的路径** |
+| `hStopEvent` 如何保证关闭流程完成 | stop 顺序固定：`SetEvent(hStop)` → 对**每个**挂起操作 `CancelIoEx`（连接/读/写）→ `WaitForSingleObject(读线程, 1000ms)` → 成功则 `CloseHandle(hPipe)`；失败进入下一行的"degraded" |
+| 读线程退出失败怎么办（fail closed） | 等待 1s 仍不退出 ⇒ 标记 `pipe_degraded=true`、账本写 `pipe_thread_stuck`、**停止接受任何新命令**、**保持所有 Job 句柄不关闭**（绝不能为了收线程而关句柄，那会触发内核杀树、丢掉取证能力）；同时 `degraded` 上报给调度器，调度器按"守护者不可用"处理（不接新 GPU 任务）。清理路径不依赖管道，仍可在主线程执行（见 §8.3） |
+| 发送端只发半个帧头或半个 payload | 读线程维护**累积缓冲**：不足 4 字节则继续等下一批字节；读到长度 `L` 后校验 `1 ≤ L ≤ 65536`，非法 ⇒ 断连 + 事件 `protocol_violation`；不足 `4+L` 字节则继续累积。**不对尚未到达的字节发起"精确读取"**，因此不存在"永远等不到的那几个字节"把线程钉死 |
+| 断连后如何重新监听 | `ReadFile` 完成且 `GetOverlappedResult` 返回 0 字节 / `ERROR_BROKEN_PIPE(109)` / `ERROR_PIPE_NOT_CONNECTED(233)` ⇒ 关闭连接与事件 → `DisconnectNamedPipe` → 重新 `CreateNamedPipeW` → 重新 `ConnectNamedPipe`；**断连不等于调度器死亡**（调度器重启/管道重置都会断连），判死只看 `hScheduler` signaled |
+
+**管道参数**
 
 ```
 CreateNamedPipeW(L"\\\\.\\pipe\\tela-gpu-custody-v1",
-                 PIPE_ACCESS_DUPLEX,
-                 PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,
-                 1,            // 单实例
-                 65536, 65536, 0, NULL)
-ConnectNamedPipe(hPipe, NULL)            // 读线程里阻塞；ERROR_PIPE_CONNECTED 视为已连上
+                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                 PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_REJECT_REMOTE_CLIENTS,
+                 1, 65536, 65536, 0, NULL)
 ```
 
-- 断开后：关闭实例 → 重新 `CreateNamedPipeW` → 重新 `ConnectNamedPipe`，循环；**断开不等于调度器死亡**（可能是调度器重启、管道被重置）。
-- 读循环用 `PeekNamedPipe` 每 1s 检查一次可读字节，以便 `hStopEvent` 能在 1s 内打断；有数据时按 4 字节长度精确读满一帧，长度非法（0 或 >64KiB）→ 断连并记事件。
-- 写超时 5s；写失败 `ERROR_BROKEN_PIPE`/`ERROR_NO_DATA` → 关闭连接、重新监听。
+- 读缓冲 8192B；单次 `ReadFile` 只提交一个缓冲，字节按到达顺序累积拼帧。
+- 写失败 `ERROR_BROKEN_PIPE`/`ERROR_NO_DATA` ⇒ 关连接重听；写 5s 超时 ⇒ `CancelIoEx` + 关连接 + 事件 `write_timeout`。
 
 **判活（唯一可信来源）**
 
 - 守护者在 `hello` 时 `OpenProcess(SYNCHRONIZE, scheduler_pid)`，并**用 `GetProcessTimes` 记录 creation_time**；此后只认 `WaitForSingleObject(hScheduler)` 的 signaled。
 - 若 `OpenProcess` 失败（权限/进程已消失）→ `hello` 失败，调度器按 fail closed 处理（不能接 GPU 任务）。
-- 判活不看心跳、不看管道、不看磁盘时间戳。心跳只用于诊断：调度器每 5s 发一次；30s 无心跳 → 写 `scheduler_stalled` 事件（**不杀任务**，长渲染本来可能长时间无输出）。
+- 判活不看心跳、不看管道、不看磁盘时间戳。心跳只用于诊断：调度器每 5s 发一次；30s 无心跳 → 写 `scheduler_stalled` 事件（**不杀任务**）。
 
 **关闭顺序（正常退出）**
 
 ```
 调度器：停止接活 → 等当前任务确认结束 → 发 shutdown → 守护者确认无 ActiveProcesses>0 → 关管道
-守护者：收到 shutdown 且无活动 Job → 关闭连接与所有副本 → 退出（退出前 fsync 账本）
-异常：调度器直接退出 → 守护者靠 hScheduler signaled 触发 §8.3
+守护者：收到 shutdown 且无活动 Job → SetEvent(hStop) → CancelIoEx × N → 等读线程 ≤1s
+        → 关连接/事件/所有 Job 副本 → fsync 账本 → 退出
+异常：调度器直接退出 → 守护者靠 hScheduler signaled 触发 §8.3（与管道状态无关）
 ```
 
-### 8.3 调度器死亡后的清理（D4-C：完整孙进程身份）
+> 证据分级：overlapped I/O、`CancelIoEx`、`ERROR_OPERATION_ABORTED`、`FILE_FLAG_OVERLAPPED` 语义属【文档】；本组合（overlapped connect+read+write、取消、重听、线程卡死降级）**尚未在本机验证**（本轮只允许改文档）⇒【未验证】，由 T-D4-13/16/17/18/19 覆盖。
+
+
+### 8.3 调度器死亡后的清理（D4-C / R5：身份分类不得一律记 gone）
 
 **身份采集（`known_set`）**
 
@@ -514,127 +551,174 @@ ConnectNamedPipe(hPipe, NULL)            // 读线程里阻塞；ERROR_PIPE_CONN
 
 只有"集合变化"时才写账本（`process_snapshot`），避免每秒刷盘。
 
+**逐项判定：`OpenProcess` 失败不得一律记 `gone`（R5）**
+
+对 `known_set ∪ 当前 PID 列表` 的每个 `(pid, creation_time)`：
+
+| 观察 | 判定 | 能否作为「该进程已退出」的证据 |
+| --- | --- | --- |
+| `OpenProcess` 返回 NULL，`GetLastError()==ERROR_INVALID_PARAMETER(87)` | `gone` | 能（该 PID 当前未分配给任何进程） |
+| `OpenProcess` 返回 NULL，`GetLastError()==ERROR_ACCESS_DENIED(5)` | `unknown` | 不能（进程存在但打不开，身份无法确认） |
+| `OpenProcess` 返回 NULL，其他错误码 | `unknown`（记 `error`） | 不能 |
+| 打开成功，`GetProcessTimes` 失败 | `unknown`（记 `error`） | 不能 |
+| 打开成功 + creation_time 相同 + `GetExitCodeProcess==STILL_ACTIVE` | `live` | 不能（需 `TerminateProcess` 后重判） |
+| 打开成功 + creation_time **不同** | `pid_reused` | 能（原进程已不在，PID 被别的进程复用） |
+| 打开成功 + creation_time 相同 + 退出码 `!= STILL_ACTIVE` | `gone`（附退出码） | 能 |
+
+**硬规则**：`known_set` 中只要有一项为 `unknown`，就**不得**产出 `cleanup_complete`、**不得**作为 `E1` 使用 ⇒ 写 `cleanup_failed{reason:"unknown_identity", unknown:[{pid, creation_time, error}]}`，保留句柄重试（fail closed）。
+
 **清理流程（守护者，调度器死亡后）**
 
 ```
 1  对每个 adopted 且未 release 的 Job：
    a  TerminateJobObject(hJob, 1) → 记录 ret + GetLastError
    b  读当前 BasicProcessIdList（可能为空）
-   c  known_set ∪ 当前列表，逐项校验：
-        h = OpenProcess(QUERY_LIMITED, pid)
-        · 打不开 ⇒ 记 gone
-        · 打得开 ⇒ GetProcessTimes(creation_time)
-            与 known_set 记录一致 且 仍活(STILL_ACTIVE) ⇒ 记 live，TerminateProcess(h, 1)
-            与 known_set 记录不一致 ⇒ 记 pid_reused（旧进程已不在，PID 被复用）
-   d  循环（≤ CLEANUP_DEADLINE=20s）直到：TerminateJobObject 返回 TRUE
-        且 当前 PID 列表为空 且 ActiveProcesses==0 且 known_set 无 live
-   e  退出码：直系子进程（若句柄仍在）读 GetExitCodeProcess；其余进程记 exit:"gone|unknown"
-        （**不伪造**：进程已消失就无法事后取退出码，账本里如实写 unknown）
-   f  成功 ⇒ 账本 cleanup_complete{attempt_id, token, evidence:"guardian_observed",
-        terminate_ok, active_after:0, pids:[{pid, creation_time, role, result, exit}],
-        elapsed_s, guardian_pid, boot_epoch, prev_hash, hash} → fsync → CloseHandle(副本)
-     失败 ⇒ 账本 cleanup_failed{…, last_error, active_after:N, live:[…]}
-        **不关句柄**，每 30s 重试；重试成功再写 cleanup_complete
+   c  known_set ∪ 当前列表，逐项按上表判定，得到
+        items = [{pid, creation_time, role, result, exit, error}]
+   d  对仍为 live 的项 TerminateProcess(h,1)，1s 后重新判定
+   e  循环（≤ CLEANUP_DEADLINE=20s）直到：
+        TerminateJobObject 返回 TRUE
+        且 当前 PID 列表为空
+        且 ActiveProcesses==0
+        且 所有已知项 result ∈ {gone, pid_reused}
+        且 unknown_count == 0
+   f  退出码：直系子进程（若句柄仍在）读 GetExitCodeProcess；
+        其余进程能读到就读，读不到如实记 exit:"gone|unknown"（不伪造数字）
+   g  成功 ⇒ 账本 cleanup_complete{
+        attempt_id, token, evidence:"guardian_observed",
+        terminate_ok, active_after:0, items:[…], unknown_count:0,
+        elapsed_s, guardian_pid, boot_id, prev_hash, hash
+      } → fsync → CloseHandle(副本)
+     失败 ⇒ 账本 cleanup_failed{
+        reason, last_error, active_after:N, unknown_count:M, items:[…]
+      }；**不关句柄**，每 30s 重试；重试成功再写 cleanup_complete
 2  写 guardian_idle；继续服务新调度器
 ```
 
-**覆盖边界（必须写明）**：
+**覆盖边界（必须写明）**
 
 - `known_set` 只能覆盖"被看到过"的进程。若某个孙进程在两次快照之间**创建又退出**，它可能从未出现在 `known_set` 里——但它退出后不可能仍在运行，而最终判据是「`ActiveProcesses==0` 且当前 PID 列表为空」，因此**存活覆盖是完整的**；`known_set` 用于"身份与退出证据"，不用于"存活穷举"。
 - 1s 快照粒度意味着：一个存活时间 <1s 且**在清理时仍活**的进程不可能漏掉（它会在清理时的当前列表里被看到）。
-- 若进程持续派生新子进程（活锁），20s deadline 到点即记 `cleanup_failed`，槽与 Job 保持占用，交给人工/重启路径（§8.6）。
+- 若进程持续派生新子进程（活锁），20s deadline 到点即记 `cleanup_failed`，槽与 Job 保持占用，交给 `E2`（重启）路径（§8.6）。
+- **权限边界**：若某个进程以更高权限运行，导致 `OpenProcess` 一律 `ERROR_ACCESS_DENIED`，该 attempt 会一直 `cleanup_failed(unknown_identity)` ⇒ 永远不能产出 `E1` ⇒ 只能靠 `E2` 恢复。这是**有意**的 fail closed（见 R-19）。
 
-### 8.4 新调度器的恢复判定（证据只有两类）
+> 证据分级：`ERROR_INVALID_PARAMETER` 表示 PID 不存在、`ERROR_ACCESS_DENIED` 表示存在但拒绝访问，属【文档】；本机实际错误码分布【未验证】，由 T-D4-15 覆盖。
 
-| 证据 | 产生者 | 强度 | 内容 |
+### 8.4 新调度器的恢复判定（R7：E1 只认守护者观测；R8：可靠启动纪元）
+
+**E1 只允许 `guardian_observed`**
+
+| 证据 | 产生者 | 能否解锁 `BLOCKED` | 内容 |
 | --- | --- | --- | --- |
-| `E1 ledger_cleanup_complete` | 守护者（`guardian_observed`）或调度器自查（`scheduler_observed`） | 强 / 中 | 终止返回值、`known_set` 逐项校验、`ActiveProcesses==0`、哈希链 |
-| `E2 boot_epoch_reset` | 调度器启动时自动比对 | 中（OS 级，未逐树观测） | 账本记录的 `boot_epoch` ≠ 当前 `boot_epoch` ⇒ 上一个启动纪元的所有进程不可能存活 |
+| `E1 ledger_cleanup_complete` | **只能是守护者**（`guardian_observed`） | 能 | 终止返回值、逐 PID 身份分类、`ActiveProcesses==0`、`unknown_count==0`、哈希链 |
+| `E2 boot_reset` | 调度器启动时自动比对 | 能（仅当"可证明重启"） | 见下节 |
+| `scheduler_observed` | 调度器自己 | **不能**（仅审计记录，不是 E1） | 见 §8.5：调度器自查后只能进 `VERIFY_PENDING`，等守护者独立复核 |
 
-**boot_epoch 计算**：`boot_epoch ≈ 系统当前 UTC 时间 − GetTickCount64()/1000`，向整秒取整，允许 ±120s 容差。
+**R8：`boot_epoch` 不能用「UTC − GetTickCount64」**
 
-- 重启（含快速启动）：`GetTickCount64` 归零 ⇒ `boot_epoch` 变化 ⇒ `E2` 成立。【文档 + 推断；W13 验证】
-- **休眠/唤醒（hibernate）不会重置 `GetTickCount64`** ⇒ `boot_epoch` 不变 ⇒ 不成立 ⇒ 仍 `BLOCKED`。这一点很关键：休眠会保留进程，不能当重启。
-- 快速启动（Fast Startup）本质上仍是"关机 → 新会话"：用户进程在关机阶段被终止，`boot_epoch` 变化；【文档 + 推断，W13 实测确认】若实测与推断不符，W13 判失败并把快速启动场景从 `E2` 的适用范围内剔除（宁可更保守）。
+上一版的算法受系统时间调整影响：把时钟往前/后拨，都会让"算出来的开机时刻"变化，从而**在没有重启的情况下误判 `E2`**——那等于用一次改时间就解锁了 `BLOCKED`，是安全漏洞。本版改为**启动纪元（boot identity）**，分两层：
+
+| 层 | 方案 | 判据 | 证据级别 |
+| --- | --- | --- | --- |
+| 主 | `NtQuerySystemInformation(SystemBootEnvironmentInformation=0x5A)` → `SYSTEM_BOOT_ENVIRONMENT_INFORMATION{BootIdentifier: GUID, FirmwareType, BootFlags}` | `BootIdentifier` 与账本记录**不相等** ⇒ 重启过；相等 ⇒ 同一次启动 | 【未验证：该结构属 WDK/内部文档，本机未实测】 |
+| 备 | `GetTickCount64()` 单调性 | 账本记录最后 `uptime`（秒）；当前 `uptime` **小于** `last_uptime − 60s` ⇒ 可证明重启过（单调计数只能归零） | 【文档：GetTickCount64 自启动起单调递增，含睡眠时间】 |
+
+**硬规则**
+
+1. **绝不使用墙钟（UTC）做判定**：无论系统时间被前调还是后调，都**不得**触发 `E2`（T-D4-23）。
+2. 主层不可用且备层无法证明重启（当前 `uptime ≥ last_uptime`）⇒ **`E2` 不可用**，保持 `BLOCKED`（T-D4-25）。
+3. 休眠/唤醒：`BootIdentifier` 不变、`uptime` 继续累加 ⇒ **不是重启**，不解锁（T-D4-24 / W14）。
+4. 快速启动（Fast Startup）：新 `BootIdentifier` ⇒ 判为重启；但必须由 W13 实测确认"快速启动后旧进程确实不存在"，否则把快速启动从 `E2` 适用范围剔除（宁可更保守）。
+5. `BootIdentifier` 读取失败（NTSTATUS 非 0）⇒ 只走备层；两层都不可用 ⇒ `BLOCKED`，并把 `boot_identity_unavailable` 写进 `blocked_reason`。
 
 **判定流程**
 
 ```
-启动 → 单实例互斥 → 连接/拉起守护者 → 读账本（哈希链 + boot_epoch）
+启动 → 单实例互斥 → 读账本（哈希链）→ 计算当前 boot_identity（主层→备层）
 → 对 DB 中 state ∈ {starting, running, terminating} 的每条记录：
    E1：账本 cleanup_complete[attempt_id].token == attempts.guardian_token
-        且 哈希链完整 且 known_set 逐项复核（pid+creation_time 不再存活）
+        且 evidence == "guardian_observed" 且 哈希链完整
+        且 逐项复核仍成立（pid+creation_time 不再存活 / unknown_count==0）
         → interrupted(recovery_evidence="ledger_cleanup_complete")
-   否则若 当前 boot_epoch != 账本最后纪元
-        → interrupted(recovery_evidence="boot_epoch_reset")
-   否则若 守护者存活 且 query_job 显示 ActiveProcesses==0 且 known_set 全灭
-        → 要求守护者补写 cleanup_complete（≤5s）→ 同 E1
+   否则若 E2 可用 且 boot_identity 与账本最后纪元明确不同
+        → interrupted(recovery_evidence="boot_reset")
+   否则若 守护者存活 且 query_job 显示 ActiveProcesses==0 且 known_set 全灭 且 unknown_count==0
+        → 要求守护者补写 guardian_observed cleanup_complete（≤5s）→ 同 E1
    否则若 守护者存活 且 ActiveProcesses>0
         → RECOVERING：要求守护者终止并确认（≤25s）→ 成功则 E1；失败 → BLOCKED
    否则
-        → BLOCKED（reason 写明缺哪类证据）
+        → BLOCKED（reason 写明缺哪类证据：E1 缺失 / E2 不可用 / 有 unknown）
 ```
 
-- 全部活动记录都拿到证据后才置 `NORMAL`。
-- `BLOCKED` / `RECOVERING` 时：`gpu_tasks_enabled=false`，`submit` 对 GPU 操作直接拒绝（不入队、不写 DB）；`/api/operations` 照常返回广告面并标注 disabled 原因。
+- 全部活动记录拿到证据后才置 `NORMAL`。
+- 恢复状态新增 `VERIFY_PENDING`（R7）：调度器已自查清理、等守护者独立复核；此状态**等同不允许接活**（`gpu_tasks_enabled=false`），但不算终态 `BLOCKED`（有明确的自动出口：守护者复核通过）。
 
-### 8.5 守护者单独崩溃（D4-A）
+### 8.5 守护者单独崩溃（D4-A / R7：自查不等于证据）
 
-**检测**（调度器侧）：调度器在 `hello` 时 `OpenProcess(SYNCHRONIZE, guardian_pid)`，每 1s `WaitForSingleObject(hGuardian, 0)`；同时任何一次命令写失败/超时（5s）也算疑似。**只有进程句柄 signaled 才判死亡**，管道断开不算。
-
-**处置分四种情况**
+**检测**（调度器侧）：`hello` 时 `OpenProcess(SYNCHRONIZE, guardian_pid)`；每 1s `WaitForSingleObject(hGuardian, 0)`；命令写失败/超时（5s）算疑似。**只有进程句柄 signaled 才判死亡**，管道断开不算。
 
 | 情况 | 处置 |
 | --- | --- |
-| 无活动任务（空闲） | `guardian_lost=true` → 立即拒绝新 GPU 任务 → 重启守护者并 `hello` → 成功则 `guardian_lost=false`（账本写 `guardian_restarted`）；失败则保持拒绝 |
-| 有任务运行，**重连/重启守护者成功** | 对新守护者 `readopt_job`（对每个活动 Job 重新 `DuplicateHandle`）+ 重新 `attach_child` + 立即 `snapshot_processes`；成功 ⇒ 账本 `guardian_readopt{new_pid, at}`，`guardian_lost=false`，**恢复接活**（此后证据链连续） |
-| 有任务运行，**重启守护者失败**（≤10s） | `guardian_lost=true` → 拒绝新 GPU 任务 → 调度器**自己**确认式终止该任务（它仍持 Job 句柄）→ 账本写 `cleanup_complete{by:"scheduler_self", evidence:"scheduler_observed"}` → 任务 `failed(guardian_lost)`；在守护者恢复前**不接新任务**（没有第二见证人，崩溃将无法取证） |
-| 有任务运行，调度器在处置过程中也崩溃 | 无 `cleanup_complete` ⇒ 下次启动 **BLOCKED**；只能靠 `E2`（重启机器）恢复 |
+| 空闲时守护者死 | `guardian_lost=true` → 拒绝新 GPU 任务 → 重启守护者 + `hello` → 成功则恢复；失败则保持拒绝 |
+| 有任务运行，重启守护者成功（≤10s） | 对新守护者 `readopt_job`（重新 `DuplicateHandle`）+ 重新 `attach_child` + 立即 `snapshot_processes`；成功 ⇒ 账本 `guardian_readopt`，`guardian_lost=false`，**恢复接活**（证据链连续） |
+| 有任务运行，重启守护者失败（>10s） | `guardian_lost=true` → 拒绝新 GPU 任务 → 调度器**自己**确认式终止（它仍持 Job 句柄）→ 账本写 `cleanup_complete{by:"scheduler_self", evidence:"scheduler_observed"}`（**审计，不是 E1**）→ 任务 `failed(guardian_lost)` → 状态进 **`VERIFY_PENDING`**：**保持该 Job 句柄不关**，等新守护者 `readopt_job` 并独立复核；复核通过 ⇒ 守护者写 `guardian_observed cleanup_complete` ⇒ 才允许 `NORMAL` 与关闭句柄 |
+| 调度器在处置/等待复核期间也崩溃 | 没有 `guardian_observed` ⇒ 下次启动 **`BLOCKED`**，只能靠 `E2` |
 
-**为什么要 `readopt_job`**：守护者重启后没有任何旧 Job 句柄（内核对象随旧守护者退出而关闭）。只有在调度器仍持有句柄时，才能重新 `DuplicateHandle` 给新守护者。若调度器也已死，句柄全部消失 → 内核按 `KILL_ON_JOB_CLOSE` 清理【实测：最后句柄关闭才触发】→ 但**无证据** ⇒ `BLOCKED`。
+**Job 句柄关闭顺序（R7 第 7 条，必须按此实现）**
 
-**证据分级的现实意义**：`guardian_observed` 有独立见证人；`scheduler_observed` 没有（调度器既是执行者又是见证人）。两者都要求"观测到 `ActiveProcesses==0` + 退出码"，但前者能在调度器随后崩溃时继续作证，后者不能。因此 **`scheduler_observed` 只用于"守护者已死、任务被就地终止"这一种场景**，且 `/api/state` 会显示 `evidence_quality`。
+```
+调度器自查终止成功
+  → 不关 hJob（保留在 pending_readopt 集合里）
+  → 账本写 scheduler_observed（审计）
+  → 状态 VERIFY_PENDING（不接活）
+  → 新守护者 readopt_job(hJob)
+  → 守护者独立复核：ActiveProcesses==0 + known_set 逐项 gone/pid_reused + unknown==0
+  → 守护者写 guardian_observed cleanup_complete
+  → 这时才允许：调度器关 hJob、清 pending_readopt、recovery_state=NORMAL
+若复核失败或守护者再也起不来 → 句柄不关、状态保持 VERIFY_PENDING/BLOCKED，等 E2
+```
+
+**为什么要 `readopt_job`**：守护者重启后没有任何旧 Job 句柄（内核对象随旧守护者退出而关闭）。只有调度器仍持有句柄时才能重新 `DuplicateHandle`。若调度器也已死，句柄全部消失 → 内核按 `KILL_ON_JOB_CLOSE` 清理【实测：最后句柄关闭才触发】→ 但**无证据** ⇒ `BLOCKED`。
+
+**为什么 `scheduler_observed` 不能当 E1**：调度器既是执行者又是见证人。它可以在"自己认为已清理"时出错或崩溃在半途，而没有第二个进程能证明它当时看到的是真的。因此自查记录只作审计，必须由新守护者**独立**核对同一份 `known_set` 与 Job 状态后，才产生 `E1`。
 
 ### 8.6 取消无证据的人工强制恢复（D4-B）
 
-**删除**上一版的 `--recovery-ack`：不再存在"操作员声明成功即放行"的路径。
+**删除**上一版的 `--recovery-ack`：不存在"操作员声明成功即放行"的路径。
 
-**允许的命令行（均只读）**
+**允许的命令行（均只读）**：`--doctor`（打印账本尾、token、`cleanup_complete` 情况、`known_set` 逐项判定、`boot_identity` 与 `uptime`、`guardian_lost`、`BLOCKED` 原因）、`--probe`（只读重跑 §5.3 探测）。
 
-- `--doctor`：打印账本尾、每条活动记录的 token、是否存在 `cleanup_complete`、`known_set` 中 PID 的存活情况、`boot_epoch` 变化、`guardian_lost`、当前 `BLOCKED` 原因。
-- `--probe`：只读重跑 §5.3 的能力探测，不改状态。
+**`BLOCKED` 的出口只有两个**
 
-**`BLOCKED` 的唯一两种出口**
+1. `E1`：**守护者**完成清理并写 `guardian_observed cleanup_complete`（含 `VERIFY_PENDING` 的独立复核）。
+2. `E2`：可证明的启动纪元变化（重启）——主层 `BootIdentifier` 不同，或备层 `uptime` 明确回落。
 
-1. `E1`：守护者仍在运行并完成清理（写 `cleanup_complete`）——新调度器等它写完（`RECOVERING` → `NORMAL`）。
-2. `E2`：机器重启（`boot_epoch` 变化）——启动时自动识别，无需人工声明。
+**明确禁止**：命令行/环境变量声明已清理；删账本；改 `scheduler.db`；删 WAL；`taskkill` 残留后自动放行；以"时间过去很久"为依据。账本缺失或哈希链断裂 ⇒ `BLOCKED`（"没有记录"≠"没有进程"）。
 
-**明确禁止（写进代码与文档）**
+**`scheduler_observed` 不是出口**：它只进审计，永远不能单独把 `BLOCKED` 变成 `NORMAL`（R7）。
 
-- 不允许通过命令行参数/环境变量声明"已清理"；
-- 不允许通过删除账本、编辑 `scheduler.db`、删除 `*.db-wal` 让系统"变干净"：账本缺失或哈希链断裂 ⇒ **`BLOCKED`**（**"没有记录"不等于"没有进程"**）；
-- 不允许 `taskkill` 掉残留进程后自动放行（`taskkill` 是人工动作，无法证明杀干净了孙进程）；
-- 不允许"时间过去很久了"作为判据。
+**`VERIFY_PENDING` 也不是出口**：它只是"等守护者复核"的中间态，期间不接活；演不下去就转 `BLOCKED`。
 
-**代价（如实写进 UI 与 README）**：某个不巧的崩溃窗口可能要求重启机器才能继续跑 GPU 任务。这是用可用性换"不误放行"，属于本轮既有裁定的必然结果。
+**代价（如实写进 UI 与 README）**：某些崩溃窗口可能要求重启机器才能继续跑 GPU 任务；权限更高的残留进程可能让 `E1` 永远不可得，只能靠重启。这是用可用性换"不误放行"。
 
 ### 8.7 恢复场景矩阵
 
 | 崩溃/异常点 | 守护者 | 账本 | 新调度器结论 |
 | --- | --- | --- | --- |
-| 创建 Job 后、adopt 前 | 活/死 | 无 adopt 记录 | 无进程 ⇒ 该 attempt 标 `interrupted(custody_not_adopted)`，`NORMAL` |
-| adopt 后、创建进程前 | 活 | adopt 有、无 child | `query_job`：`ActiveProcesses==0`、`known_set` 空 ⇒ `cleanup_complete(empty_job)` ⇒ `NORMAL` |
-| 运行中（正常渲染） | 活 | adopt + child + snapshots | 守护者终止并逐项确认 ⇒ `interrupted(ledger_cleanup_complete)` |
-| `TERMINATING` 中 | 活 | adopt + child + 终止重试 | 守护者继续终止并确认 ⇒ `interrupted`（不猜 `cancelled`，见 R-07） |
-| 运行中 | **死** | 无 `cleanup_complete` | **`BLOCKED`**；只能等 `E2`（重启） |
-| 运行中，守护者先死、调度器成功就地清理 | 死 | `cleanup_complete{by:"scheduler_self"}` | `interrupted(scheduler_observed)`，`NORMAL`（后续新任务需守护者恢复） |
-| 任意点 | 死 | 有 `cleanup_complete` | 校验哈希链 + `known_set` 复核 ⇒ `NORMAL` |
-| 账本损坏/截断/缺失 | 任意 | 哈希链断或无文件 | **`BLOCKED`**（不把"无文件"当干净） |
-| 机器重启（含快速启动） | 任意 | 旧 `boot_epoch` | 自动写 `boot_epoch_reset` ⇒ 各活动记录 `interrupted` ⇒ `NORMAL` |
-| 休眠唤醒 | 任意 | `boot_epoch` 不变 | **不成立** ⇒ 保持原状态（该 BLOCKED 仍 BLOCKED） |
+| 创建 Job 后、adopt 前 | 活/死 | 无 adopt 记录 | 无进程 ⇒ 标 `interrupted(custody_not_adopted)`，`NORMAL` |
+| adopt 后、创建进程前 | 活 | adopt 有、无 child | `query_job`：`ActiveProcesses==0`、`known_set` 空 ⇒ `guardian_observed cleanup_complete(empty_job)` ⇒ `NORMAL` |
+| 运行中（正常渲染） | 活 | adopt + child + snapshots | 守护者终止并逐项确认（无 unknown）⇒ `E1` ⇒ `NORMAL` |
+| `TERMINATING` 中 | 活 | adopt + child + 终止重试 | 守护者继续终止并确认 ⇒ `E1` ⇒ `NORMAL`（不猜 `cancelled`） |
+| 运行中，守护者先死，调度器成功自查终止 | 死 | 只有 `scheduler_observed` | **`VERIFY_PENDING`**：不接活；新守护者复核通过后才 `NORMAL`；复核不了 ⇒ `BLOCKED` |
+| 运行中，守护者先死，调度器在自查/等待期再崩 | 死 | 无 `guardian_observed` | **`BLOCKED`**，只能等 `E2` |
+| 任意点，两者都死 | 死 | 无 | **`BLOCKED`**；只能等 `E2` |
+| 任意点 | 死 | `guardian_observed cleanup_complete` 存在 | 校验哈希链 + 逐项复核 ⇒ `NORMAL` |
+| 账本损坏/截断/缺失 | 任意 | 哈希链断或无文件 | **`BLOCKED`** |
+| 机器重启 / 快速启动 | 任意 | `BootIdentifier` 不同 | `E2` ⇒ 各活动记录 `interrupted(boot_reset)` ⇒ `NORMAL`（快速启动待 W13 确认） |
+| 休眠唤醒 | 任意 | `BootIdentifier` 相同、`uptime` 继续 | **不成立** ⇒ 保持原状态 |
+| 系统时间被前调/后调（未重启） | 任意 | 刻意不使用墙钟 | **不触发 `E2`** ⇒ 保持原状态（T-D4-23） |
+| `BootIdentifier` 不可读且 `uptime` 无法证明重启 | 任意 | E2 不可用 | **`BLOCKED`**，`blocked_reason="boot_identity_unavailable"` |
 
-
----
 
 ## 9. serve 生命周期（含 D5 端口归属）
 
@@ -694,7 +778,7 @@ IMPLEMENTED_OPERATIONS = ("render", "serve_start", "serve_stop")   # 广告面
 - `supported_operations()` 返回 `IMPLEMENTED_OPERATIONS`。
 - `/api/operations` → `{"operations": ["render","serve_start","serve_stop"], "unavailable": {"serve_infer": "HTTP transport not implemented"}}`。
 - 提交 `serve_infer` → `ok=false`，`error="serve_infer HTTP transport not implemented; operation unavailable"`（**不是**"未知操作"）。
-- `/api/state` 增字段：`custody_mode`、`custody_probe{ok, api, error, negative_control}`、`recovery_state`、`recovery_evidence`、`evidence_quality`、`guardian_lost`、`blocked_reason`、`gpu_tasks_enabled`、`guardian{connected,pid,ledger_tail,boot_epoch}`、`serve_owner.unhealthy`。
+- `/api/state` 增字段：`custody_mode`、`custody_probe{ok, api, error, negative_control, handle_list:[w,nul]}`、`recovery_state`、`recovery_evidence`、`evidence_quality`、`guardian_lost`、`blocked_reason`、`gpu_tasks_enabled`、`guardian{connected,pid,ledger_tail,boot_id,degraded}`、`pending_readopt`（R7：仍保留 Job 句柄等复核的 attempt 列表）、`serve_owner.unhealthy`。
 
 ### 10.2 任务状态可见性
 
@@ -721,10 +805,14 @@ def migrate(conn):
 
 ```sql
 ALTER TABLE attempts ADD COLUMN guardian_epoch TEXT NOT NULL DEFAULT '';      -- 账本关联的守护者纪元
-ALTER TABLE attempts ADD COLUMN evidence_quality TEXT NOT NULL DEFAULT '';    -- guardian_observed/scheduler_observed/boot_epoch_reset
-ALTER TABLE attempts ADD COLUMN recovery_evidence TEXT NOT NULL DEFAULT '';   -- ledger_cleanup_complete/boot_epoch_reset
+ALTER TABLE attempts ADD COLUMN evidence_quality TEXT NOT NULL DEFAULT '';    -- guardian_observed / boot_reset（scheduler_observed 只进审计）
+ALTER TABLE attempts ADD COLUMN recovery_evidence TEXT NOT NULL DEFAULT '';   -- ledger_cleanup_complete / boot_reset
 ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      -- 运行期快照留档（只读诊断用）
+ALTER TABLE attempts ADD COLUMN boot_id TEXT NOT NULL DEFAULT '';             -- R8：启动纪元标识（账本同源）
+ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   -- R7：句柄保留、等守护者独立复核
 ```
+
+`pending_readopt=1` 的记录必须在**守护者写 `guardian_observed cleanup_complete` 之后**才允许清零并关闭 Job 句柄（§8.5）；进程重启后发现 `pending_readopt=1` 且无 `E1` ⇒ `BLOCKED`。
 
 - `add_column_if_missing` 用 `PRAGMA table_info(attempts)` 判重（可重复执行）。
 - 迁移在**单事务**内完成；任一步失败 ⇒ 回滚 + 拒绝启动（`RuntimeError`，退出码非 0），不带着半迁移库运行。
@@ -753,17 +841,22 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 | F-14 | `guardian_lost=true` | 不接新 GPU 任务；已有任务按 §8.5 处置；直到 `readopt_job` 成功 |
 | F-15 | 守护者未恢复且调度器再次崩溃 | 下次启动 `BLOCKED`（无第二见证人） |
 | F-16 | 人为删账本/改 DB/`taskkill` 后试图继续 | 不解除 `BLOCKED`；只有 `E1`/`E2` 能解除 |
+| F-17 | `known_set` 中存在 `unknown`（拒绝访问 / `GetProcessTimes` 失败 / 其他错误） | 不得产出 `cleanup_complete`；`cleanup_failed(unknown_identity)`；保持 `BLOCKED`/`VERIFY_PENDING` |
+| F-18 | 只有 `scheduler_observed` 记录 | 不解锁；进 `VERIFY_PENDING`；必须等守护者独立复核 |
+| F-19 | `VERIFY_PENDING` 期间守护者无法复核 | 转 `BLOCKED`；**不关闭**待复核的 Job 句柄 |
+| F-20 | `BootIdentifier` 不可读且 `uptime` 无法证明重启 | `E2` 不可用；保持 `BLOCKED`（`boot_identity_unavailable`） |
+| F-21 | 墙钟被调整（前调/后调） | 不影响 `E2` 判定；不得因改时间解锁 |
 
 ---
 
 ## 13. 必答问题（重述结论）
 
 **Q1 是否已解决"调度器崩溃后旧进程树无法确认"？**
-设计层面：是。证据链由守护者产生（`cleanup_complete` 含 `TerminateJobObject` 返回值、逐 PID `creation_time` 复核、`ActiveProcesses==0`、哈希链），新调度器必须凭证据才恢复调度；无证据即 `BLOCKED`。
+设计层面：是。证据链只能由守护者产生（`cleanup_complete` 含 `TerminateJobObject` 返回值、逐 PID 四分类身份判定且 `unknown_count==0`、`ActiveProcesses==0`、哈希链）；新调度器必须凭 `E1`（或 `E2` 重启证据）才恢复调度，`scheduler_observed` 不算证据，无证据即 `BLOCKED`。
 **但现在不能宣称已解决**：本轮是设计，护栏代码与实机验证都还没做；仓库当前仍是有缺陷的版本。
 
 **Q2 守护进程也崩了怎么保证不误放行？**
-分两种（§8.5）：① **只崩守护者、调度器还活** → 调度器 10s 内重启守护者并 `readopt_job`（重新 `DuplicateHandle` + 重新 `attach_child` + 立即快照），成功则证据链连续、继续接活；失败则调度器就地确认式终止任务并写 `scheduler_observed` 证据，在守护者恢复前不接新任务。② **两者都崩** → 句柄全部关闭，内核按 `KILL_ON_JOB_CLOSE` 杀树【实测：最后一个句柄关闭才触发】，但**没有观测证据** ⇒ `BLOCKED`，没有任何命令行/改库/删账本能解锁；只有重启机器（`boot_epoch` 变化，`E2`）或守护者补写证据（`E1`）能解除。
+分两种（§8.5）：① **只崩守护者、调度器还活** → 调度器 10s 内重启守护者并 `readopt_job`（重新 `DuplicateHandle` + 重新 `attach_child` + 立即快照），成功则证据链连续、继续接活；失败则调度器就地确认式终止，但只能写 `scheduler_observed`（**不是 `E1`**）⇒ 进 `VERIFY_PENDING`、**保留 Job 句柄**、不接新任务，等新守护者独立复核后才 `NORMAL`。② **两者都崩** → 句柄全部关闭，内核按 `KILL_ON_JOB_CLOSE` 杀树【实测：最后一个句柄关闭才触发】，但**没有观测证据** ⇒ `BLOCKED`，没有任何命令行/改库/删账本能解锁；只有可证明的启动纪元变化（重启，`E2`）或守护者补写 `guardian_observed` 证据（`E1`）能解除。
 
 **Q3 是否还有生产路径绕过 JobList？**
 没有。生产创建只有 §5.1 一条；`suspended_assign`、`Popen` 两条仅测试可用，且 `T-R3-8` 做源码级断言（生产文件不得出现 `CREATE_SUSPENDED`/`AssignProcessToJobObject`/`ResumeThread`）。JobList 不可用时拒绝任务而不是换路。
@@ -773,7 +866,7 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 
 ---
 
-## 14. 测试矩阵（保留原有全部；新增 26 项）
+## 14. 测试矩阵（保留原有全部；新增 50 项）
 
 ### 14.1 保留（不得删除、不得弱化）
 
@@ -785,10 +878,11 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 
 | 编号 | 对应要求 | 断言 |
 | --- | --- | --- |
-| T-D2-1 | 探测成功（真实句柄） | 属性列表 + `JOB_LIST`（真实 Job 句柄）+ `HANDLE_LIST`（**真实可继承管道句柄**）全成功 ⇒ `custody_mode="joblist"`、`probe_ok=true`；探测后句柄全部已关闭（`GetHandleInformation` 失败/`INVALID` 双证） |
+| T-D2-1 | 探测成功（真实句柄） | 属性列表 + `JOB_LIST`（真实 Job 句柄）+ `HANDLE_LIST`（**真实管道写端 + 真实 NUL 句柄，2 元素**）全成功 ⇒ `custody_mode="joblist"`、`probe_ok=true`；探测后四个句柄 + 属性列表全部已释放（`GetHandleInformation` 失败/`INVALID` 双证） |
 | T-D2-2 | 探测失败 | monkeypatch `UpdateProcThreadAttribute(JOB_LIST)` 返回 FALSE ⇒ `unsupported`、`submit` 拒绝 GPU 任务、无进程创建、探测句柄无泄漏 |
-| T-D2-3 | 探测不得用假句柄 | 静态/行为断言：探测实现里 `HANDLE_LIST` 的 `lpValue` 指向真实 `CreatePipe` 写端；不得出现空数组或伪造常量 |
+| T-D2-3 | 探测不得用假句柄 | 静态/行为断言：探测实现里 `HANDLE_LIST` 的 `lpValue` 指向真实 `CreatePipe` 写端**和真实 `CreateFileW("NUL")` 句柄**；不得出现空数组、单元素数组或伪造常量 |
 | T-D2-4 | 生产重做检查 | monkeypatch 生产路径的属性调用失败 ⇒ 该任务 `failed`，且**不是**用 `probe_ok` 放行 |
+| T-D2-5 | **R4** 探测与生产句柄列表逐位一致 | 对比探测与生产两处的 `HANDLE_LIST`：元素个数（2）、顺序（写端在前、NUL 在后）、`cbSize = 2*sizeof(HANDLE)`、两个句柄的 `HANDLE_FLAG_INHERIT` 均为 1；`JOB_LIST` 均为 1 个真实 Job 句柄；除命令行外其余属性/标志位完全相同 |
 | T-R3-4 | 创建即入 Job | `CreateProcessW` 返回后 `ActiveProcesses>=1`、`BasicProcessIdList` 含该 pid、`AssignProcessToJobObject` 调用计数 == 0 |
 | T-R3-5 | HandleList 限制继承 | 未列入的可继承句柄在子进程内不可用；列出的可用 |
 | T-R3-6 | breakaway 不可逃逸 | 孙进程请求 `CREATE_BREAKAWAY_FROM_JOB` 后仍在 Job 内，`TerminateJobObject` 后不存活；Job `LimitFlags==0x2000` |
@@ -807,12 +901,24 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 | T-D4-6 | 清理完成后才恢复 | 守护者清理耗时 2s：期间提交 GPU 任务被拒；证据落盘后才 `NORMAL` |
 | T-D4-7 | **D4-A** 守护者单独崩溃（空闲） | 杀守护者：`guardian_lost=true`、新任务被拒；重启守护者 + `hello` 成功 ⇒ 恢复接活，账本有 `guardian_restarted` |
 | T-D4-8 | **D4-A** 守护者单独崩溃（运行中）且 `readopt` 成功 | 任务继续跑完并正常确认；账本有 `guardian_readopt`；`evidence_quality` 仍为 `guardian_observed` |
-| T-D4-9 | **D4-A** 守护者单独崩溃且重启失败 | 调度器就地确认式终止 ⇒ `cleanup_complete{by:"scheduler_self"}`、`evidence_quality="scheduler_observed"`；在守护者恢复前新任务被拒 |
+| T-D4-9 | **D4-A/R7** 守护者单独崩溃且重启失败 | 调度器就地确认式终止 ⇒ 账本只有 `scheduler_observed`（审计） ⇒ 状态 `VERIFY_PENDING`、`hJob` 保留、新任务被拒；守护者恢复并独立复核后才 `NORMAL` |
 | T-D4-10 | **D4-B** 无人工强制恢复 | 源码/CLI 断言：不存在 `--recovery-ack`；删账本、改 DB、`taskkill` 残留后 `recovery_state` 仍 `BLOCKED`；只有 `E1`/`E2` 能转 `NORMAL` |
 | T-D4-11 | **D4-C** 孙进程身份完整 | 假进程树：父 + 2 个孙（不同 creation_time）⇒ `known_set` 覆盖全部；清理报告逐项 `result`；`exit` 为 `gone/unknown` 时不伪造数字 |
 | T-D4-12 | **D4-C** 快照节奏 | 运行 3s 内 `snapshot_processes` ≥3 次；集合变化才写账本 |
 | T-D4-13 | **D4-D** 管道机制 | 断连（杀掉管道对端但进程仍活）不触发清理；进程句柄 signaled 才触发；`shutdown` 拒绝在 `ActiveProcesses>0` 时通过 |
-| T-D4-14 | **D4-B/E2** 重启纪元 | 注入 `boot_epoch` 变化 ⇒ 自动 `interrupted(boot_epoch_reset)` + `NORMAL`；注入"仅休眠"（epoch 不变）⇒ **不**解锁 |
+| T-D4-14 | **D4-B/E2** 重启纪元 | 注入 `boot_identity` 变化 ⇒ 自动 `interrupted(boot_reset)` + `NORMAL`；注入"仅休眠"（`BootIdentifier` 不变、`uptime` 继续）⇒ **不**解锁 |
+| T-D4-15 | **R5** OpenProcess 四分类 | 注入四种返回：`ERROR_INVALID_PARAMETER` ⇒ `gone`；`ERROR_ACCESS_DENIED` ⇒ `unknown`；creation_time 不同 ⇒ `pid_reused`；`GetProcessTimes` 失败 ⇒ `unknown`；并断言 `unknown_count>0` 时**不产出** `cleanup_complete` |
+| T-D4-16 | **R5** unknown 即 fail closed | 一个 attempt 中混入 1 个 `unknown` ⇒ 账本只有 `cleanup_failed(unknown_identity)`；`E1` 不可用；保持 `BLOCKED`/`VERIFY_PENDING` |
+| T-D4-17 | **R6** 连接阻塞可停止 | 未连接时发 stop ⇒ `ConnectNamedPipe` 的 `CancelIoEx` 生效，读线程 1s 内退出，`GetOverlappedResult` 得到 `ERROR_OPERATION_ABORTED` |
+| T-D4-18 | **R6** 读阻塞可停止 | 连接后对端不发数据即发 stop ⇒ 读线程 1s 内退出；**断言实现中没有"靠 Peek 打断阻塞读"的代码路径**（源码扫描 `PeekNamedPipe` 不得用于取消） |
+| T-D4-19 | **R6** 半帧与重听 | 对端只发 2 字节帧头后静默 ⇒ 守护者不崩、不越界、等到完整帧；只发半个 payload 后断开 ⇒ 丢弃该帧、重新监听、不产生半条命令 |
+| T-D4-20 | **R6** 读线程卡死 fail closed | 注入"线程不退出" ⇒ `degraded=true`、账本 `pipe_thread_stuck`、**Job 句柄不被关闭**、调度器不再接活；守护者主线程仍能完成崩溃清理 |
+| T-D4-21 | **R7** scheduler_observed 不解锁 | 只有 `scheduler_observed` 的账本 ⇒ 新调度器 `VERIFY_PENDING`（不是 `NORMAL`）；`submit` 拒绝；`gpu_tasks_enabled=false` |
+| T-D4-22 | **R7** 保留句柄直到复核 | 自查终止后 `hJob` 仍可查询（`ActiveProcesses` 可读）；新守护者 `readopt_job` 成功并写 `guardian_observed` 后，`hJob` 才被关闭（断言语柄有效性时间点） |
+| T-D4-23 | **R8** 改时间不触发 E2 | 注入系统时间前调 1 小时 / 后调 1 小时（模拟 `GetSystemTime` 跳变）⇒ `boot_identity` 与 `uptime` 都不变 ⇒ **不**解锁，保持原状态 |
+| T-D4-24 | **R8** 休眠不触发 E2 | 注入 `BootIdentifier` 相同 + `uptime` 增长 ⇒ 不触发；`BLOCKED` 不被误解除 |
+| T-D4-25 | **R8** uptime 无法证明重启 | 注入"当前 `uptime` ≥ 上次记录"（无法区分重启）⇒ `E2` 不可用，保持 `BLOCKED` |
+| T-D4-26 | **R8** boot 标识不可读 | 注入 `NtQuerySystemInformation` 失败且 uptime 不回落 ⇒ `blocked_reason="boot_identity_unavailable"`，不自动解锁 |
 | T-R2-5 | `TERMINATING` 持久化 | 进入后重开 DB：状态为 `terminating`，四列有值 |
 | T-R2-6 | `TERMINATING` 期间不启动下一任务 | 槽占用、下一任务保持 `queued`；延迟确认后释放并写 `pending_terminal_state` |
 | T-R2-7 | 终止失败槽不释放 | 注入 `TerminateJobObject=FALSE` ⇒ `failed(termination unconfirmed)`、`slot_held=true` |
@@ -835,14 +941,16 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 | W6 | 启动调度器（正常桌面会话，非本沙箱） | `custody_mode=="joblist"`、`custody_probe.ok==true`、`negative_control` 有记录 |
 | W7 | 提交 1 个假渲染任务 | 创建瞬间 `ActiveProcesses>=1`；`AssignProcessToJobObject` 计数 0；任务 `success` |
 | W8 | 任务运行中 `taskkill /F` 调度器 | 守护者 20s 内写 `cleanup_complete`；`tasklist` 查不到该 fake 进程；重启 → `NORMAL`、`interrupted(ledger_cleanup_complete)` |
-| W9 | 任务运行中同时 `taskkill /F` 调度器与守护者 | 重启 → `BLOCKED`、`gpu_tasks_enabled=false`、`submit` 被拒；**不存在任何命令行开关能解锁**；重启机器 → 自动 `interrupted(boot_epoch_reset)` → `NORMAL` |
+| W9 | 任务运行中同时 `taskkill /F` 调度器与守护者 | 重启 → `BLOCKED`、`gpu_tasks_enabled=false`、`submit` 被拒；**不存在任何命令行开关能解锁**；重启机器 → 自动 `interrupted(boot_reset)` → `NORMAL` |
 | W9b | **D4-A**：任务运行中只杀守护者 | 调度器 10s 内重启守护者并 `readopt_job` 成功；任务继续并 `success`；账本有 `guardian_readopt`；`evidence_quality` 保持 `guardian_observed` |
-| W9c | **D4-A**：杀守护者后立刻禁用其重启（改名/占位） | 调度器就地终止任务并写 `scheduler_observed` 证据；`guardian_lost=true` 期间新任务被拒 |
+| W9c | **R7**：杀守护者并禁止其重启，直到调度器自查完成 | 调度器就地终止任务 ⇒ 只有 `scheduler_observed` 审计 ⇒ 状态 `VERIFY_PENDING`、`gpu_tasks_enabled=false`、**`hJob` 仍可查询**；恢复守护者后 `readopt_job` 独立复核 ⇒ 写 `guardian_observed` ⇒ 才 `NORMAL` 并关句柄 |
 | W10 | serve_start（假 `/health` 服务） | 健康 + 端口归属通过才成为 owner；owner 期间 `serve_infer` 仍被拒 |
 | W11 | 运行中外部进程抢占端口（换绑） | watchdog ≤5s 内关闭推理入口、写审计事件、serve 进程不被杀 |
 | W12 | 连续 3 个任务 + 中途取消/超时各一次 | 每次都在 `slot_released` 事件之后下一任务才 `running`；无 `slot_held` 残留 |
-| **W13** | 正常重启机器 / 快速启动重启 | `boot_epoch` 变化被识别、活动记录自动 `interrupted(boot_epoch_reset)`；**并确认**快速启动场景下旧 fake 进程确实不存在（若不成立，把快速启动从 `E2` 适用范围剔除） |
-| **W14** | 休眠 → 唤醒（不重启） | `boot_epoch` **不变**；`BLOCKED` 不被误解除；`_running` 槽状态不变 |
+| **W13** | 正常重启机器 / 快速启动重启 | `BootIdentifier` 变化被识别、活动记录自动 `interrupted(boot_reset)`；**并确认**快速启动后旧 fake 进程确实不存在（若不成立，把快速启动从 `E2` 适用范围剔除） |
+| **W14** | 休眠 → 唤醒（不重启） | `BootIdentifier` 不变、`uptime` 继续增长；`BLOCKED` 不被误解除；`_running` 槽状态不变 |
+| **W15** | **R8**：未重启时手工向前/向后调整系统时间 | `boot_identity` 与 `uptime` 判定均不受影响；`BLOCKED` 不被解锁；`E2` 不触发（记录调时前后的 `boot_identity`） |
+| **W16** | **R8**：`BootIdentifier` 读取失败（受限账户/模拟） | `blocked_reason="boot_identity_unavailable"`；仅当 `uptime` 明确回落才允许 `E2`，否则保持 `BLOCKED` |
 
 每步都要保存：`/api/state`、`/api/custody`、账本尾部、`tasklist` 快照、事件表导出。
 
@@ -852,11 +960,11 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 
 | 编号 | 风险 | 级别 | 说明与处置 |
 | --- | --- | --- | --- |
-| R-01 | 本机是嵌套 Job 环境（DSH 会话本身在 Job 内） | 高 | breakaway/句柄实测结论不能直接外推到"双击 bat 无父 Job"；W6-W14 必须在真实桌面会话重跑 |
+| R-01 | 本机是嵌套 Job 环境（DSH 会话本身在 Job 内） | 高 | breakaway/句柄实测结论不能直接外推到"双击 bat 无父 Job"；W6-W16 必须在真实桌面会话重跑 |
 | R-02 | `PROC_THREAD_ATTRIBUTE_JOB_LIST` 属 Win10 1607+ 特性 | 中 | 老系统/被策略禁用时 `custody_mode=unsupported` → 拒绝任务；不降级 |
 | R-03 | 文档说"未设 BREAKAWAY_OK 时请求 breakaway 会失败"，本机观察到"创建成功但仍在 Job 内" | 中 | 两种表现都"未逃逸"，但必须按"仍在 Job 内"设计（不依赖错误码），并保留 T-R3-6 |
 | R-04 | 双崩溃后没有任何观测证据 | 高 | 只能靠 `E2`（重启）解锁；**故意不接受人工声明**（D4-B）。代价是可能要重启机器 |
-| R-05 | `boot_epoch` 判定依赖 `GetTickCount64` 语义与快速启动行为 | 中 | 休眠不重置、重启重置属【文档/推断】；W13/W14 实测；若快速启动例外则从 `E2` 剔除该场景 |
+| R-05 | 启动纪元判定（`BootIdentifier` / `uptime`）尚未实测 | 中 | 主层 `NtQuerySystemInformation` 属 WDK/内部文档，可能不可用；备层仅在 `uptime` 明确回落时成立；两者不可用 ⇒ 保持 `BLOCKED`。W13/W14/W15/W16 实测 |
 | R-06 | `IsProcessInJob` 不能区分"同 Job 内其他进程抢占端口" | 中 | 文档明示；同一 Job 内被注入的进程仍是盲区 |
 | R-07 | `TERMINATING` 期间崩溃后的最终状态 | 低 | 一律写 `interrupted`（附证据），不尝试还原 `cancelled` |
 | R-08 | 孙进程持有日志管道写端导致 EOF 延迟 | 低 | grace 3s 后强制关读端，事件 `log_drain_forced`；不影响退出确认 |
@@ -864,11 +972,17 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 | R-10 | 守护者与调度器同用户互杀（恶意进程） | 中 | 不是安全边界，只解决"崩溃后确认"；同用户恶意代码不在威胁模型内 |
 | R-11 | 未在真实 Tela 上验证（CUDA 上下文、显存释放） | 高 | 属 B2；本轮及下轮都不声称 |
 | R-12 | `ActiveProcesses` 读数抖动 | 低 | 确认循环有 deadline 与多次读数；宁可不确认 |
-| **R-13** | `scheduler_observed` 证据没有独立见证人 | 中 | 只用于"守护者已死、就地终止"；`/api/state.evidence_quality` 明示；崩溃后不再作为恢复依据 |
+| **R-13** | `scheduler_observed` 没有独立见证人 | 中 | **不是 `E1`**：只进审计；自查后仅进 `VERIFY_PENDING`，必须由新守护者独立复核才产生 `E1`（R7） |
 | **R-14** | 守护者丢失期间若调度器再崩，任务无法取证 | 高 | 设计上进入 `BLOCKED`（F-15）；只能重启 |
 | **R-15** | 1s 快照粒度：极短命进程可能未被 `known_set` 见过 | 低 | 存活覆盖仍完整（最终 `ActiveProcesses==0` + 空 PID 列表）；`known_set` 只用于身份证据 |
 | **R-16** | 守护者重启后 `readopt_job` 依赖调度器仍持有句柄 | 中 | 若调度器已死则无法 readopt ⇒ `BLOCKED`；这是刻意设计 |
 | **R-17** | 本版设计尚未实现，仓库仍是"挂起→Assign"版本 | 高 | 明确不宣称 R3 已解决；等 C师 批准后按 §17 实施 |
+| **R-19** | 权限更高的残留进程会让 `OpenProcess` 一律 `ACCESS_DENIED`（R5） | 中 | 该 attempt 永远得不到 `E1` ⇒ 只能靠 `E2`（重启）；有意 fail closed |
+| **R-20** | `NtQuerySystemInformation(SystemBootEnvironmentInformation)` 属非 Win32 正式 API（R8） | 中 | 可能不可用/结构随版本变化；不可用则只走 `uptime` 备层，两层都不成立即 `BLOCKED` |
+| **R-21** | `uptime` 备层的"短会话"盲区（R8） | 中 | 若重启后新会话 `uptime` 已超过上次记录，则**无法证明**重启 ⇒ 不自动解锁（安全方向的漏判） |
+| **R-22** | `BootIdentifier` 相等但机器做过"快速启动恢复"之外的休眠迁移 | 低 | 休眠不改变 `BootIdentifier`、进程保留 ⇒ 不解锁是正确行为；文档已写明 |
+| **R-23** | overlapped 管道实现复杂（R6） | 中 | 取消/关闭/重听路径多，易出竞态；用 T-D4-13/16/17/18/19/20 覆盖，未全部通过前不视为可信 |
+| **R-24** | `VERIFY_PENDING` 期间如果守护者迟迟不出现（R7） | 中 | 该状态不接活、句柄不关；演不下去转 `BLOCKED`，最终靠重启 |
 
 ---
 
@@ -877,16 +991,16 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 | 阶段 | 内容 | 提交粒度 | 完成判据 |
 | --- | --- | --- | --- |
 | P0 | 设计定稿（本文件）+ C师 批复 | 不提交代码 | 批复记录 |
-| P1 | `jobobject.py`：JobList + HandleList + NUL stdin + 四项证据位 + **真实句柄能力探测** + D1 三项确认；删除生产挂起路径 | 1 个 commit | T-D2-1..4、T-R3-4..8、T-D1-1..3 绿 |
-| P2 | `db.py`/`models.py`：迁移 v2 + `TERMINATING` 持久化 + `known_set_json`/`evidence_quality` 列 | 1 个 commit | T-R2-5/6/7 绿；旧库迁移演练 |
-| P3 | `guardian.py` + `custody.py`：管道等待机制（D4-D）、adopt/attach/snapshot/release、`known_set` 核对（D4-C）、账本哈希链 | 1 个 commit | T-D4-1/4/5/6/11/12/13 绿 |
-| P4 | `gpuscheduler.py`：恢复判定（`E1`/`E2`）、`RECOVERY_BLOCKED`、**删除 `--recovery-ack`**（D4-B）、`_release_slot` 收敛、`/api/custody` | 1 个 commit | T-D4-3/10/14 绿；BLOCKED 全路径拒绝 |
-| P5 | `gpuscheduler.py`：守护者丢失处置与 `readopt_job`（D4-A）+ `guardian_lost` 门禁 | 1 个 commit | T-D4-7/8/9 绿 |
+| P1 | `jobobject.py`：JobList + HandleList + NUL stdin + 四项证据位 + **真实句柄能力探测（R4：`[w, nul]` 两句柄）** + D1 三项确认；删除生产挂起路径 | 1 个 commit | T-D2-1..5、T-R3-4..8、T-D1-1..3 绿 |
+| P2 | `db.py`/`models.py`：迁移 v2 + `TERMINATING` 持久化 + `known_set_json`/`evidence_quality`/`boot_id` 列 | 1 个 commit | T-R2-5/6/7 绿；旧库迁移演练 |
+| P3 | `guardian.py` + `custody.py`：**overlapped 管道（R6）**、adopt/attach/snapshot/release、**四分类身份判定（R5）**、账本哈希链 | 1 个 commit | T-D4-1/4/5/6/11/12/13/15..20 绿 |
+| P4 | `gpuscheduler.py`：恢复判定（**E1 仅 guardian_observed**、**E2 boot identity（R8）**）、`RECOVERY_BLOCKED`、**删除 `--recovery-ack`**（D4-B）、`_release_slot` 收敛、`/api/custody` | 1 个 commit | T-D4-3/10/21..26 绿；BLOCKED 全路径拒绝 |
+| P5 | `gpuscheduler.py`：守护者丢失处置与 `readopt_job`（D4-A）+ **`VERIFY_PENDING` 与句柄保留（R7）** + `guardian_lost` 门禁 | 1 个 commit | T-D4-7/8/9/22 绿 |
 | P6 | `netinfo.py` + serve 端口归属（D5）+ `serve_stop` FIFO 复核 | 1 个 commit | T-R4-7..11 绿 |
 | P7 | `whitelist.py` 广告面（D6）+ `client.py` 注释 | 1 个 commit | T-R1-4 绿 |
 | P8 | 文档 §12 增补 + 交付说明 | 1 个 commit | 文档与代码一致 |
-| P9 | 全量回归（原有 33 项 + 新增 26 项） | — | 全绿，无删测 |
-| P10 | 实机验证 W6–W14（真实桌面会话，含 W13/W14 重启与休眠） | — | 全通过或明确记录失败项 |
+| P9 | 全量回归（原有 33 项 + 新增 50 项） | — | 全绿，无删测 |
+| P10 | 实机验证 W6–W16（真实桌面会话，含 W13/W14 重启与休眠、W15 改时间、W16 boot 标识不可读） | — | 全通过或明确记录失败项 |
 
 > 顺序刻意把 D4-A（readopt）放在恢复判定之后：先保证"没有证据不放行"，再谈"恢复可用性"。
 
@@ -897,7 +1011,7 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 3. 崩溃：D4 场景矩阵（§8.7）+ 守护者单独崩溃三分支（§8.5）+ 账本完整性 + 无人工解锁路径。
 4. serve：D5 五项 + `serve_stop` FIFO。
 5. 回归：原有 33 项全绿。
-6. 实机：W6–W14（含 `boot_epoch` 重启/休眠判定）。
+6. 实机：W6–W16（含 `boot identity` / `uptime` 的重启、休眠、改时间、标识不可读判定）。
 7. 交付：commit 清单 + 测试原文 + 旧服务 SHA256 + 残留风险（本文 §16）。
 
 ---
@@ -919,7 +1033,9 @@ ALTER TABLE attempts ADD COLUMN known_set_json TEXT NOT NULL DEFAULT '';      --
 | 真实可继承句柄形态的启动探测（D2） | 【未验证】 | 本轮只允许改文档；T-D2-1..4 覆盖 |
 | 跨进程 `DuplicateHandle` + 守护者持副本（D4） | 【未验证】 | 需写 guardian 代码；P3/T-D4-1 覆盖 |
 | 命名管道阻塞读 + `WaitForMultipleObjects` 组合（D4-D） | 【未验证】 | 同上；T-D4-13 覆盖 |
-| `boot_epoch` 在重启/快速启动/休眠下的行为（E2） | 【未验证，文档语义待实测】 | W13/W14 覆盖 |
-| 守护者单独死亡时 `readopt_job` 的时序（D4-A） | 【未验证】 | T-D4-7/8/9 与 W9b/W9c 覆盖 |
+| `boot identity` 在重启/快速启动/休眠/改时间下的行为（E2） | 【未验证，文档语义待实测】 | W13/W14/W15/W16 覆盖 |
+| 守护者单独死亡时 `readopt_job` 的时序（D4-A） | 【未验证】 | T-D4-7/8/9/22 与 W9b/W9c 覆盖 |
+| overlapped 管道的取消/关闭/重听（R6） | 【未验证】 | T-D4-17/18/19/20 覆盖 |
+| `OpenProcess` 在受保护进程上的错误码分布（R5） | 【未验证】 | T-D4-15/16 覆盖 |
 
 > 以上均为单机单时刻观测；`DuplicateHandle` 副本语义与 `KILL_ON_JOB_CLOSE` 的"最后句柄"行为属微软文档明确保证【文档】，本机只做了同进程内验证【实测】；跨进程复制与崩溃时序仍属【未验证】，由 P3/P4 与 W8/W9 覆盖。
