@@ -1,0 +1,188 @@
+import csv, os, subprocess, sys
+
+ROOT="/tmp/ia_p2suite"
+BIN=os.environ.get("BIN","/tmp/ia_event_detector_p2f")
+HEADER=["requestedTime","actualTime","pairKey","status","idA","idB","normDistance",
+        "minBodyJointNorm","minBodyJointPair","qualityA","qualityB","proximityCandidate"]
+WHEADER=["windowIndex","pairKey","startRequested","endRequested","windowSeconds",
+         "windowExpectedFrames","pairFrames","pairCoverage","dataInsufficient"]
+OHEADER=["windowIndex","startRequested","endRequested","expectedFrames","okFramesTotal",
+         "coverageOverall","groupCount","multiPairWindow"]
+
+def pt(t,d,q=0.8,pair="1-2",prox="true",act=None):
+    a,b=pair.split("-")
+    at=t if act is None else act
+    return [f"{t:.3f}",f"{at:.3f}",pair,"ok",a,b,"2.0000",f"{d:.4f}","leftWrist|rightHip",
+            f"{q:.4f}",f"{q:.4f}",prox]
+def gap(t,status="gap_single"):
+    return [f"{t:.3f}",f"{t:.3f}","",status,"","","","","","","",""]
+
+def build(name,rows,pairs=("1-2",),coverage=1.0):
+    d=os.path.join(ROOT,name); os.makedirs(d,exist_ok=True)
+    with open(f"{d}/frames.csv","w",newline="",encoding="utf-8") as f:
+        w=csv.writer(f); w.writerow(HEADER); w.writerows(rows)
+    end=max(float(r[0]) for r in rows)+0.25
+    n=max(1,int(round(end/0.25)))
+    with open(f"{d}/windows.csv","w",newline="",encoding="utf-8") as f:
+        w=csv.writer(f); w.writerow(WHEADER)
+        for i,p in enumerate(pairs):
+            w.writerow([i,p,"0.000",f"{end:.3f}","1.0",str(n),str(n),f"{coverage:.3f}","false"])
+    with open(f"{d}/windows_overview.csv","w",newline="",encoding="utf-8") as f:
+        w=csv.writer(f); w.writerow(OHEADER)
+        w.writerow(["0","0.000",f"{end:.3f}",str(n),str(n),f"{coverage:.3f}",str(len(pairs)),"false"])
+    return d
+
+def run(name):
+    d=os.path.join(ROOT,name); out=os.path.join(ROOT,name+"_out")
+    r=subprocess.run([BIN,d,out],capture_output=True,text=True)
+    rows=[]
+    p=f"{out}/events_p2.csv"
+    if os.path.exists(p):
+        with open(p,encoding="utf-8") as f: rows=list(csv.DictReader(f))
+    return r,rows
+
+E=lambda t,q=0.8,pair="1-2",act=None: pt(t,0.05,q,pair,"true",act)
+Cq=lambda t,pair="1-2": pt(t,0.08,0.2,pair)
+H=lambda t,pair="1-2": pt(t,0.12,0.8,pair)
+F=lambda t,d=0.30,pair="1-2": pt(t,d,0.8,pair)
+
+def contact(rows): return [r for r in rows if r["eventType"] in
+    ("possible_contact","sustained_proximity_candidate","proximity_candidate_ended")]
+def p1rows(rows): return [r for r in rows if r["eventType"] in
+    ("approach","proximity_candidate","separation")]
+def near(a,b,tol=0.01): return abs(float(a)-float(b))<=tol
+
+CASES={}
+CASES["S1"]=([E(0),E(.25),E(.5),gap(.75)],("1-2",),1.0)
+CASES["S2"]=([E(i*0.25) for i in range(5)],("1-2",),1.0)
+CASES["S3"]=([E(0),E(.25),E(.5),E(.75),F(1.0),F(1.25),E(1.5),E(1.75),E(2.0),F(2.25),F(2.5)],("1-2",),1.0)
+CASES["S4"]=([E(i*0.25) for i in range(6)]+[F(1.5),F(1.75)],("1-2",),1.0)
+CASES["S5"]=([E(0),E(.25),E(.5),E(.75),F(1.0),gap(1.25)],("1-2",),1.0)
+CASES["S6"]=([E(0),E(.25),E(.5),E(1.20),E(1.45)],("1-2",),1.0)
+CASES["S7"]=([E(0),E(.25),E(.5),pt(.75,0.05,0.8,"1-3"),pt(1.0,0.05,0.8,"1-3"),pt(1.25,0.05,0.8,"1-3")],("1-2","1-3"),1.0)
+CASES["S9"]=([E(0),E(.25),E(.5),Cq(.75),Cq(1.0),Cq(1.25)],("1-2",),0.2)
+CASES["S13"]=([E(0),E(.25),E(.5),Cq(.75),Cq(1.0),Cq(1.25),E(1.5),E(1.75)],("1-2",),1.0)
+CASES["S14"]=([E(i*0.25) for i in range(6)]+[F(1.5,0.18),F(1.75,0.18),F(2.0),F(2.25)],("1-2",),1.0)
+CASES["S15"]=([E(0),E(.25),gap(.5)],("1-2",),1.0)
+CASES["S16"]=([E(i*0.25) for i in range(5)]+[F(1.25,0.18),F(1.5,0.18),F(1.75),F(2.0),E(2.25),E(2.5),E(2.75)],("1-2",),1.0)
+CASES["S17"]=([E(0),E(.25),E(.5),H(.75),H(1.0),F(1.25),F(1.5)],("1-2",),1.0)
+CASES["S18"]=([E(i*0.25) for i in range(6)]+[F(1.5,0.30),F(1.75,0.18),F(2.0),F(2.25)],("1-2",),1.0)
+CASES["S18b"]=([E(i*0.25) for i in range(6)]+[F(1.5,0.18),F(1.75,0.30),F(2.0,0.30)],("1-2",),1.0)
+CASES["S21"]=([E(0),E(.19),E(.38),E(.57)],("1-2",),1.0)
+# S23：P1 连续计数跨中断残留（修复 B 的定向回归）
+CASES["S23"]=([E(0),E(.25),gap(.5),E(.75),E(1.0),E(1.25)],("1-2",),1.0)
+# S24/S25：previousRow 与"全局倒序丢弃"路径
+CASES["S24"]=([E(0),E(.25),E(.5),pt(.25,0.05,0.8,"1-3"),
+              pt(.75,0.05,0.8,"1-3"),pt(1.0,0.05,0.8,"1-3"),pt(1.25,0.05,0.8,"1-3")],("1-2","1-3"),1.0)
+CASES["S25"]=([E(0),E(.25),E(.5),pt(.25,0.05,0.8,"1-2"),pt(.75,0.05,0.8,"1-2"),pt(1.0,0.05,0.8,"1-2")],("1-2",),1.0)
+# S22：previousRow 原始行邻接（重复行后切换 pair）
+CASES["S22"]=([E(0),E(.25),E(.5),pt(.55,0.05,0.8,"1-2",act=.55),
+              pt(.75,0.05,0.8,"1-3"),pt(1.0,0.05,0.8,"1-3"),pt(1.25,0.05,0.8,"1-3")],("1-2","1-3"),1.0)
+
+for k,(rows,pairs,cov) in CASES.items(): build(k,rows,pairs,cov)
+
+fails=[]; lines=[]
+def ck(case,name,cond,detail=""):
+    tag=f"{case}:{name}"
+    if cond: lines.append(f"PASS {tag}")
+    else:
+        fails.append(tag); lines.append(f"FAIL {tag} {detail}")
+
+for case in CASES:
+    r,rows=run(case)
+    c=contact(rows)
+    ck(case,"exit0",r.returncode==0,r.stderr[:80])
+    ck(case,"consistency","p2ConsistencyOK=true" in r.stdout)
+    if case=="S1":
+        ck(case,"一条possible",len(c)==1 and c[0]["eventType"]=="possible_contact")
+        ck(case,"gap关闭",c[0]["closeReason"]=="gap")
+        ck(case,"end=0.50",near(c[0]["endActualTime"],0.50))
+        ck(case,"中断无退出证据",c[0]["exitConfirmFrames"]=="0" and c[0]["exitReason"]=="")
+    elif case=="S2":
+        p=[x for x in c if x["eventType"]=="possible_contact"]
+        s=[x for x in c if x["eventType"]=="sustained_proximity_candidate"]
+        ck(case,"升级",len(p)==1 and p[0]["closeReason"]=="upgraded" and p[0]["isStageRecord"]=="true")
+        ck(case,"possible end=0.75",near(p[0]["endActualTime"],0.75))
+        ck(case,"possible frames=4",p[0]["frames"]=="4")
+        ck(case,"sustained parent",len(s)==1 and s[0]["parentEventId"]==p[0]["eventId"])
+        ck(case,"sustained end=1.00",near(s[0]["endActualTime"],1.00))
+    elif case=="S3":
+        ck(case,"两条possible",len(c)==2 and all(x["eventType"]=="possible_contact" for x in c))
+        ck(case,"均threshold",[x["closeReason"] for x in c]==["threshold","threshold"])
+        ck(case,"结束点",near(c[0]["endActualTime"],0.75) and near(c[1]["endActualTime"],2.00))
+        ck(case,"无ended",not any(x["eventType"]=="proximity_candidate_ended" for x in rows))
+        ck(case,"退出证据存在",c[0]["exitConfirmFrames"]=="2" and c[0]["exitReason"]=="distance")
+    elif case=="S4":
+        s=[x for x in c if x["eventType"]=="sustained_proximity_candidate"]
+        e=[x for x in c if x["eventType"]=="proximity_candidate_ended"]
+        ck(case,"sustained end=1.25",len(s)==1 and near(s[0]["endActualTime"],1.25))
+        ck(case,"ended 立即产出",len(e)==1 and near(e[0]["startActualTime"],1.50) and near(e[0]["endActualTime"],1.75))
+        ck(case,"ended parent",e and e[0]["parentEventId"]==s[0]["eventId"])
+    elif case=="S5":
+        ck(case,"gap关闭",len(c)==1 and c[0]["closeReason"]=="gap" and near(c[0]["endActualTime"],0.75))
+        ck(case,"无ended",not any(x["eventType"]=="proximity_candidate_ended" for x in rows))
+    elif case=="S6":
+        ck(case,"timeGap",len(c)==1 and c[0]["closeReason"]=="timeGap" and near(c[0]["endActualTime"],0.50))
+        ck(case,"gapSplits=0","gapSplits=0" in r.stdout)
+    elif case=="S7":
+        a=[x for x in c if x["pairKey"]=="1-2"]; b=[x for x in c if x["pairKey"]=="1-3"]
+        ck(case,"旧pair pairChanged",len(a)==1 and a[0]["closeReason"]=="pairChanged")
+        ck(case,"新pair独立",len(b)==1 and b[0]["closeReason"]=="dataEnd")
+        ck(case,"无跨pair父引用",all(x["parentEventId"]=="" for x in a+b))
+    elif case=="S9":
+        ck(case,"不升级",len(c)==1 and c[0]["eventType"]=="possible_contact")
+        ck(case,"不关闭",c[0]["closeReason"]=="dataEnd")
+        ck(case,"low+degraded",c[0]["dataQualityLevel"]=="low" and c[0]["degradedGeometryPoints"]=="3")
+    elif case=="S13":
+        p=[x for x in c if x["eventType"]=="possible_contact"]
+        s=[x for x in c if x["eventType"]=="sustained_proximity_candidate"]
+        ck(case,"恢复后升级",len(p)==1 and p[0]["closeReason"]=="upgraded")
+        ck(case,"起点不重置",near(s[0]["startActualTime"],0.0) and near(p[0]["startActualTime"],0.0))
+        ck(case,"possible end=1.25",near(p[0]["endActualTime"],1.25))
+        ck(case,"degraded=3",p[0]["degradedGeometryPoints"]=="3")
+    elif case=="S14":
+        e=[x for x in c if x["eventType"]=="proximity_candidate_ended"]
+        ck(case,"观察窗产出",len(e)==1 and near(e[0]["startActualTime"],2.00) and near(e[0]["endActualTime"],2.25))
+    elif case=="S15":
+        ck(case,"无接触记录",len(c)==0)
+    elif case=="S16":
+        ck(case,"四条",len(c)==4)
+        ck(case,"新链 start=2.25",any(x["eventType"]=="possible_contact" and near(x["startActualTime"],2.25) for x in c))
+        ck(case,"ended 1.75-2.00",any(x["eventType"]=="proximity_candidate_ended" and near(x["startActualTime"],1.75) for x in c))
+    elif case=="S17":
+        ck(case,"迟滞不关闭",len(c)==1 and c[0]["closeReason"]=="threshold")
+        ck(case,"end落在迟滞区",near(c[0]["endActualTime"],1.00))
+        ck(case,"frames=5",c[0]["frames"]=="5")
+        ck(case,"无ended",not any(x["eventType"]=="proximity_candidate_ended" for x in rows))
+    elif case=="S18":
+        e=[x for x in c if x["eventType"]=="proximity_candidate_ended"]
+        ck(case,"不采用首个确认点",len(e)==1 and near(e[0]["startActualTime"],2.00))
+    elif case=="S18b":
+        e=[x for x in c if x["eventType"]=="proximity_candidate_ended"]
+        ck(case,"count=1分支",len(e)==1 and near(e[0]["startActualTime"],1.75) and near(e[0]["endActualTime"],2.00))
+    elif case=="S21":
+        ck(case,"四点才创建",len(c)==1 and near(c[0]["startActualTime"],0.0) and near(c[0]["endActualTime"],0.57))
+        ck(case,"未升级",c[0]["eventType"]=="possible_contact")
+    elif case=="S22":
+        a=[x for x in contact(rows) if x["pairKey"]=="1-2" and x["eventType"]=="possible_contact"]
+        b=[x for x in contact(rows) if x["pairKey"]=="1-3"]
+        ck(case,"重复行后仍按邻接判pairChanged",len(a)==1 and a[0]["closeReason"]=="pairChanged")
+        ck(case,"重复行未污染新pair",len(b)==1 and b[0]["closeReason"]=="dataEnd")
+        ck(case,"duplicatesDropped=1","duplicatesDropped=1" in r.stdout)
+    elif case=="S24":
+        a=[x for x in contact(rows) if x["pairKey"]=="1-2"]
+        b=[x for x in contact(rows) if x["pairKey"]=="1-3"]
+        ck(case,"倒序行不计入邻接",len(a)==1 and a[0]["closeReason"]=="pairChanged")
+        ck(case,"倒序行不破新pair",len(b)==1 and b[0]["closeReason"]=="dataEnd")
+        ck(case,"outOfOrderDropped=1","outOfOrderDropped=1" in r.stdout)
+        ck(case,"旧pair区间不变",near(a[0]["endActualTime"],0.50))
+    elif case=="S25":
+        ck(case,"同pair倒序不破链",any(x["eventType"]=="sustained_proximity_candidate" for x in c))
+        ck(case,"outOfOrderDropped=1","outOfOrderDropped=1" in r.stdout)
+    elif case=="S23":
+        p1=[x for x in p1rows(rows) if x["eventType"]=="proximity_candidate"]
+        ck(case,"P1 不跨 gap 拼事件",len(p1)==1 and near(p1[0]["startActualTime"],0.75),str([(x["startActualTime"],x["endActualTime"]) for x in p1]))
+
+for l in lines: print(l)
+print(f"\nTOTAL={len(lines)} FAILS={len(fails)}")
+sys.exit(1 if fails else 0)

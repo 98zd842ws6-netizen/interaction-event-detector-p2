@@ -1,0 +1,340 @@
+--- /Users/zc5452/WorkBuddy/2026-12-08-22-29-07/InteractionAnalyzer/P2-修复前-源码快照.swift.txt	2026-12-09 12:21:25
++++ /Users/zc5452/WorkBuddy/2026-12-08-22-29-07/InteractionAnalyzer/Tools/InteractionEventDetector.swift	2026-12-09 12:41:43
+@@ -185,8 +185,17 @@
+ // MARK: - 状态机
+ 
+ /// 名义采样间隔（与 PairRelationAnalyzer 默认 4FPS 一致）。仅用于把点数换算为名义时长。
+-let nominalDt: Double = 0.25
++/// 可通过环境变量 EVENT_NOMINAL_DT 覆盖（合法区间 0.05~2.0 秒），未设置时保持 0.25 —— 默认路径行为不变。
++var nominalDt: Double = 0.25
+ 
++/// 从环境读取并校验 nominalDt；返回是否发生了覆盖。
++func applyNominalDtOverride() -> Bool {
++    guard let raw = ProcessInfo.processInfo.environment["EVENT_NOMINAL_DT"],
++          let v = Double(raw), v.isFinite, v >= 0.05, v <= 2.0 else { return false }
++    nominalDt = v
++    return true
++}
++
+ // MARK: - P2 基础：时长、阈值、判定
+ 
+ /// 名义时长 = (点数 - 1) × dt。纯函数，便于单元断言。
+@@ -194,11 +203,18 @@
+     Double(max(1, pointCount - 1)) * dt
+ }
+ 
+-/// 最低实际时长 = 0.8 × 名义时长。
+-/// 3 点 -> 0.40；4 点 -> 0.60；5 点 -> 0.80。
++/// 名义关系推导值：0.8 × 名义时长（3 点 -> 0.40，4 点 -> 0.60，5 点 -> 0.80）。
++/// 注意：**它不是判定门槛**，只用于文档与自检；判定一律用下面三个固定常量。
++/// 原因（v3 §7.2）：P2 的创建/升级点数是语义固定的 3 与 5，
++/// 门槛若跟着 dt 或点数漂移，会出现"采样率一变、语义就变"和"越晚升级要求越久"两种荒谬结果。
+ func minRequiredDuration(pointCount: Int, dt: Double = nominalDt) -> Double {
+     0.8 * nominalDuration(pointCount: pointCount, dt: dt)
+ }
++
++/// 固定判定门槛（已批准，不随 nominalDt 配置、也不随点数增长而改变）。
++let possibleCreateMinDuration: Double = 0.40   // 创建 possible：连续进入 >= 3 点且 >= 0.40s
++let sustainedUpgradeMinDuration: Double = 0.80 // 升级 sustained：连续进入 >= 5 点且 >= 0.80s
++let endedMinDuration: Double = 0.20            // ended：连续 2 点且 >= 0.20s
+ 
+ struct ThresholdSet {
+     let enter: Double
+@@ -282,6 +298,9 @@
+ 
+     var possibleId: String?
+     var sustainedId: String?
++    /// possible 创建所在的点索引。升级要求 index > 本值，保证阶段记录至少占 1 帧，
++    /// 避免"同一帧先创建再升级"produce 出 start==end 的退化阶段记录。
++    var createdAtIndex: Int?
+ }
+ 
+ /// ended 观察窗。count 初值可能为 1（由退出确认点尾部证据初始化）。
+@@ -855,17 +874,20 @@
+     windows: [WindowRowLite],
+     id: String,
+     supersededBy: String?,
+-    endIndexOverride: Int? = nil
++    endIndexOverride: Int? = nil,
++    includeExitEvidence: Bool = true
+ ) -> ProducedEvent? {
+     guard let startIdx = chain.eventStartIndex else { return nil }
+     // 升级时 possible 的 end 必须取升级前一点（endIndexOverride），不能含升级点
+     let endIdx = endIndexOverride ?? chain.lastContinuationIndex
+     guard endIdx >= startIdx, endIdx < s.points.count else { return nil }
+-    let exit: ExitEvidence? = (reason == .upgraded)
+-        ? nil
+-        : makeExitEvidence(points: s.points,
++    // 只有"有效点满足退出条件"（threshold）才存在退出确认点；
++    // upgraded 是阶段边界，gap/timeGap/pairChanged/dataEnd 是数据中断，三者都不得伪造退出证据。
++    let exit: ExitEvidence? = (reason == .threshold && includeExitEvidence)
++        ? makeExitEvidence(points: s.points,
+                            lastContinuationIndex: chain.lastContinuationIndex,
+                            confirmEndIndex: confirmEndIndex)
++        : nil
+     return buildEvent(
+         eventId: "", pairKey: s.pairKey, type: .possibleContact,
+         closeReason: reason, points: s.points, startIndex: startIdx, endIndex: endIdx,
+@@ -874,7 +896,7 @@
+         breakpoints: stats.breakpoints,
+         p2EventId: id, isStageRecord: supersededBy != nil,
+         parentEventId: nil, supersededBy: supersededBy, exit: exit,
+-        minRequiredOverride: minRequiredDuration(pointCount: 3)
++        minRequiredOverride: possibleCreateMinDuration
+     )
+ }
+ 
+@@ -890,9 +912,12 @@
+     guard let startIdx = chain.eventStartIndex else { return nil }
+     let endIdx = chain.lastContinuationIndex
+     guard endIdx >= startIdx, endIdx < s.points.count else { return nil }
+-    let exit = makeExitEvidence(points: s.points,
+-                                lastContinuationIndex: chain.lastContinuationIndex,
+-                                confirmEndIndex: confirmEndIndex)
++    // 同上：只有 threshold 才有退出确认点
++    let exit: ExitEvidence? = (reason == .threshold)
++        ? makeExitEvidence(points: s.points,
++                           lastContinuationIndex: chain.lastContinuationIndex,
++                           confirmEndIndex: confirmEndIndex)
++        : nil
+     return buildEvent(
+         eventId: "", pairKey: s.pairKey, type: .sustainedProximityCandidate,
+         closeReason: reason, points: s.points, startIndex: startIdx, endIndex: endIdx,
+@@ -902,7 +927,7 @@
+         p2EventId: id, isStageRecord: false,
+         parentEventId: chain.possibleId, supersededBy: nil,
+         exit: exit,
+-        minRequiredOverride: minRequiredDuration(pointCount: 5)
++        minRequiredOverride: sustainedUpgradeMinDuration
+     )
+ }
+ 
+@@ -925,7 +950,7 @@
+         p2EventId: id, isStageRecord: false,
+         parentEventId: sustainedId, supersededBy: nil,
+         isBoundary: true,
+-        minRequiredOverride: minRequiredDuration(pointCount: 2)
++        minRequiredOverride: endedMinDuration
+     )
+ }
+ 
+@@ -995,6 +1020,16 @@
+     }
+ }
+ 
++/// P1 三类机器在数据中断后的计数清理。
++/// closeActive 只处理"已激活"的类型；仅累积了 1~2 个满足点但尚未激活的计数会残留，
++/// 断点后可能跨中断凑满门槛（尤其 proximity_candidate 不校验 generation）。
++func resetP1MachineCounters(_ s: inout PairState) {
++    for t in EventType.p1Cases {
++        s.consecutiveOK[t] = 0
++        s.consecutiveBad[t] = 0
++    }
++}
++
+ /// 每个被接受的点推进一步阶段链。
+ func advanceChain(
+     _ s: inout PairState,
+@@ -1018,7 +1053,7 @@
+                 entryRunStart: index, eventStartIndex: nil,
+                 consecutiveEntry: 1, badRun: 0,
+                 lastEntryIndex: index, lastContinuationIndex: index,
+-                possibleId: nil, sustainedId: nil
++                possibleId: nil, sustainedId: nil, createdAtIndex: nil
+             )
+         }
+         return
+@@ -1076,18 +1111,21 @@
+     // 创建 possible：连续进入 >= 3 且实际时长 >= 0.40（固定门槛）
+     if c.phase == .accumulating, c.consecutiveEntry >= 3 {
+         let start = s.points[c.entryRunStart]
+-        if p.actualTime - start.actualTime >= minRequiredDuration(pointCount: 3) - 1e-9 {
++        // 固定门槛 0.40s：不随 nominalDt 配置漂移（v3 §7.2）
++        if p.actualTime - start.actualTime >= possibleCreateMinDuration - 1e-9 {
+             c.possibleId = allocateP2Id()
+             c.eventStartIndex = c.entryRunStart
++            c.createdAtIndex = index
+             c.phase = .possible
+         }
+     }
+ 
+     // 升级 sustained：连续进入 >= 5 + 两道质量闸
+     if c.phase == .possible, c.consecutiveEntry >= 5, let startIdx = c.eventStartIndex,
+-       let possibleId = c.possibleId {
++       let possibleId = c.possibleId, let createdAt = c.createdAtIndex,
++       index > createdAt {
+         let duration = p.actualTime - s.points[startIdx].actualTime
+-        if duration >= minRequiredDuration(pointCount: 5) - 1e-9,
++        if duration >= sustainedUpgradeMinDuration - 1e-9,
+            qualityEligiblePoint(p),
+            qualityEligibleEvent(points: s.points, startIndex: startIdx,
+                                 endIndex: index, pairKey: s.pairKey, windows: windows) {
+@@ -1174,6 +1212,7 @@
+     }
+     let inputDir = args[1]
+     let outputDir = args.count >= 3 ? args[2] : inputDir
++    let nominalDtOverridden = applyNominalDtOverride()
+     let framesPath = "\(inputDir)/frames.csv"
+     let windowsPath = "\(inputDir)/windows.csv"
+     let overviewPath = "\(inputDir)/windows_overview.csv"
+@@ -1193,8 +1232,18 @@
+     for row in windowsTable.rows {
+         let pairKey = windowsTable.value(row, "pairKey")
+         guard !pairKey.isEmpty else { continue }
+-        guard let s = toDouble(windowsTable.value(row, "startRequested")),
+-              let e = toDouble(windowsTable.value(row, "endRequested")) else { continue }
++        // 优先用 CSV 给出的窗口边界；缺失时按 windowIndex × windowSeconds 重建（v3 §六 约定），
++        // 避免上游只给 windowIndex 时整段质量数据静默消失。
++        var startReq = toDouble(windowsTable.value(row, "startRequested"))
++        var endReq = toDouble(windowsTable.value(row, "endRequested"))
++        if startReq == nil || endReq == nil {
++            guard let idx = toInt(windowsTable.value(row, "windowIndex")) else { continue }
++            let ws = toDouble(windowsTable.value(row, "windowSeconds")) ?? 1.0
++            guard ws > 0 else { continue }
++            startReq = Double(idx) * ws
++            endReq = (Double(idx) + 1) * ws
++        }
++        guard let s = startReq, let e = endReq else { continue }
+         let cov = toDouble(windowsTable.value(row, "pairCoverage")) ?? 0
+         let insuff = toBool(windowsTable.value(row, "dataInsufficient")) ?? false
+         windows.append(WindowRowLite(
+@@ -1358,6 +1407,7 @@
+                 _ = closeChainOnInterrupt(&s, reason: .gap, stats: scanStats,
+                                           windows: windows,
+                                           allocateP2Id: nextP2Id, emit: emitContact)
++                resetP1MachineCounters(&s)   // 未激活但已累积的连续计数一并清零
+                 s.generation += 1
+                 s.lastAccepted = nil
+                 pairStates[key] = s
+@@ -1373,7 +1423,9 @@
+             continue
+         }
+ 
+-        // pairChanged：仅当上一条 CSV 记录也是 ok 且 pairKey 不同
++        // pairChanged：仅当上一条 CSV 记录也是 ok 且 pairKey 不同。
++        // previousRow 严格按"原始 CSV 行邻接"维护（含 gap 行、重复/倒序被丢弃的 ok 行），
++        // 这是 P1 已裁定语义（D1），P2 的接触链沿用同一口径，不改成"相邻有效记录"。
+         if let prev = previousRow, prev.status == "ok", prev.pairKey != key, !prev.pairKey.isEmpty {
+             if var old = pairStates[prev.pairKey] {
+                 let n = closeActive(&old, reason: .pairChanged, endIndexOverride: nil)
+@@ -1385,6 +1437,7 @@
+                 _ = closeChainOnInterrupt(&old, reason: .pairChanged, stats: scanStats,
+                                           windows: windows,
+                                           allocateP2Id: nextP2Id, emit: emitContact)
++                resetP1MachineCounters(&old)
+                 pairStates[prev.pairKey] = old
+             }
+         }
+@@ -1415,6 +1468,7 @@
+                 _ = closeChainOnInterrupt(&s, reason: .timeGap, stats: scanStats,
+                                           windows: windows,
+                                           allocateP2Id: nextP2Id, emit: emitContact)
++                resetP1MachineCounters(&s)
+                 s.generation += 1          // 断点后续点重新积累，不与断点前组窗口
+                 s.lastAccepted = nil
+                 store(s)
+@@ -1510,6 +1564,7 @@
+         _ = closeChainOnInterrupt(&s, reason: .dataEnd, stats: scanStats,
+                                   windows: windows,
+                                   allocateP2Id: nextP2Id, emit: emitContact)
++        resetP1MachineCounters(&s)
+         pairStates[key] = s
+     }
+ 
+@@ -1715,6 +1770,17 @@
+         "endedEventCount": p2EndedCount,
+         "epIdsIssued": nextP2Number - 1
+     ]
++    // 计数语义拆分：P2 视图同时含 P1 三类（测量层事件）与接触类（候选层事件），
++    // 单一 interactionFactCount 会掩盖两层来源，这里显式拆开。
++    let p1ViewCount = p2Events.filter { !$0.type.isP2Contact }.count
++    let contactRecords = p2Events.filter { $0.type.isP2Contact }
++    let contactStageCount = contactRecords.filter { $0.isStageRecord }.count
++    let contactBoundaryCount = contactRecords.filter { $0.isBoundary }.count
++    let contactFactCount = contactRecords.count - contactStageCount - contactBoundaryCount
++    p2Counts["p1EventCount"] = p1ViewCount
++    p2Counts["contactEventCount"] = contactRecords.count
++    p2Counts["contactFactCount"] = contactFactCount
++    p2Counts["nominalDtMilli"] = Int((nominalDt * 1000).rounded())
+     for type in EventType.allCases {
+         p2Counts["events_\(type.rawValue)"] = p2Events.filter { $0.type == type }.count
+     }
+@@ -1730,6 +1796,15 @@
+     if p2EndedCount != p2BoundaryCount {
+         p2Errors.append("endedEventCount(\(p2EndedCount)) != boundaryRecordCount(\(p2BoundaryCount))")
+     }
++    if p1ViewCount + contactRecords.count != p2RecordCount {
++        p2Errors.append("p1EventCount(\(p1ViewCount)) + contactEventCount(\(contactRecords.count)) "
++                        + "!= eventRecordCount(\(p2RecordCount))")
++    }
++    if contactFactCount + contactStageCount + contactBoundaryCount != contactRecords.count {
++        p2Errors.append("contactFact(\(contactFactCount)) + contactStage(\(contactStageCount)) "
++                        + "+ contactBoundary(\(contactBoundaryCount)) "
++                        + "!= contactEventCount(\(contactRecords.count))")
++    }
+     // 阶段记录必须能追溯到 sustained，且 sustained.parent 指回它
+     for e in p2Events where e.isStageRecord {
+         guard let by = e.supersededBy else {
+@@ -1790,6 +1865,9 @@
+     print("p2Records=\(p2RecordCount) p2Facts=\(p2FactCount) p2Stage=\(p2StageCount) "
+           + "p2Boundary=\(p2BoundaryCount) p2Ended=\(p2EndedCount) "
+           + "p2ConsistencyOK=\(p2ConsistencyOK)")
++    print("nominalDt=\(String(format: "%.3f", nominalDt)) overridden=\(nominalDtOverridden) "
++          + "p1EventCount=\(p1ViewCount) contactEventCount=\(contactRecords.count) "
++          + "contactFactCount=\(contactFactCount)")
+     for e in p2Errors { print("P2_CONSISTENCY_ERROR=\(e)") }
+     print("eventsP2CSV=\(p2CSVPath)")
+     print("eventsP2JSON=\(p2JSONPath)")
+@@ -1848,10 +1926,20 @@
+         else { passed = false; lines.append("FAIL \(name) \(detail)") }
+     }
+ 
+-    // 时长纯函数：3->0.40 / 4->0.60 / 5->0.80
+-    check("duration 3pt", abs(minRequiredDuration(pointCount: 3) - 0.40) < 1e-9)
+-    check("duration 4pt", abs(minRequiredDuration(pointCount: 4) - 0.60) < 1e-9)
+-    check("duration 5pt", abs(minRequiredDuration(pointCount: 5) - 0.80) < 1e-9)
++    // 门槛必须固定：0.40 / 0.80 / 0.20，且不受 nominalDt 配置影响
++    check("gate create fixed", possibleCreateMinDuration == 0.40)
++    check("gate upgrade fixed", sustainedUpgradeMinDuration == 0.80)
++    check("gate ended fixed", endedMinDuration == 0.20)
++    do {
++        let saved = nominalDt
++        nominalDt = 0.50                      // 模拟 EVENT_NOMINAL_DT=0.5
++        check("gate 不随 dt 漂移",
++              possibleCreateMinDuration == 0.40 && sustainedUpgradeMinDuration == 0.80,
++              "dt=0.5 时门槛被改动")
++        check("推导值确实随 dt 变化（证明二者不同源）",
++              abs(minRequiredDuration(pointCount: 3) - 0.80) < 1e-9)
++        nominalDt = saved
++    }
+ 
+     // ---------- S8：两个 PairState 的状态隔离 ----------
+     do {
+@@ -1939,6 +2027,27 @@
+         check("S20 阶段记录沿用创建时 id", events.first?.p2EventId == idAtCreate)
+     }
+ 
++    // ---------- S20b：同帧创建与升级必须分开（防御性约束） ----------
++    do {
++        let windows = mkTestWindows(["1-2"])
++        var seq = 300
++        let alloc: () -> String = { seq += 1; return String(format: "EP%06d", seq) }
++        var s = PairState(pairKey: "1-2")
++        s.points = (0..<5).map { mkTestPoint(Double($0) * 0.25, d: 0.05) }
++        // 人为构造"刚在同一帧创建、点数已够升级"的状态
++        s.chain = StageChain(
++            generation: 0, phase: .possible, entryRunStart: 0, eventStartIndex: 0,
++            consecutiveEntry: 5, badRun: 0, lastEntryIndex: 4, lastContinuationIndex: 4,
++            possibleId: "EPFIXED", sustainedId: nil, createdAtIndex: 4
++        )
++        var evs: [ProducedEvent] = []
++        advanceChain(&s, index: 4, windows: windows, stats: testStats,
++                     allocateP2Id: alloc) { evs.append($0) }
++        var stillPossible = false
++        if case .possible? = s.chain?.phase { stillPossible = true }
++        check("S20b 同帧不升级", evs.isEmpty && stillPossible, "evs=\(evs.count)")
++    }
++
+     lines.append(passed ? "SELFTEST=PASS" : "SELFTEST=FAIL")
+     for l in lines { print(l) }
+     return passed
