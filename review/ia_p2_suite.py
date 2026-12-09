@@ -1,4 +1,4 @@
-import csv, os, subprocess, sys
+import csv, os, shutil, subprocess, sys, time
 
 ROOT="/tmp/ia_p2suite"
 BIN=os.environ.get("BIN","/tmp/ia_event_detector_p2f")
@@ -94,7 +94,13 @@ CASES["S33"]=(E5()+[pt(1.13,0.10,0.8,"1-2","false"), pt(1.26,0.30,0.8,"1-2","tru
 
 for k,(rows,pairs,cov) in CASES.items(): build(k,rows,pairs,cov)
 
+# S26 输出目录预清理：保证读到的 events_p2.csv 只可能由本次运行产生，排除上一次运行/其他用例的残留
+S26_OUT=os.path.join(ROOT,"S26_out")
+if os.path.isdir(S26_OUT): shutil.rmtree(S26_OUT)
+
 fails=[]; lines=[]
+T_SUITE_START=time.time()
+
 def ck(case,name,cond,detail=""):
     tag=f"{case}:{name}"
     if cond: lines.append(f"PASS {tag}")
@@ -201,6 +207,41 @@ for case in CASES:
              "S29":(1.26,1.52),"S30":(1.26,1.46),"S31":(1.26,1.56)}[case]
         if exp is None:
             ck(case,"跨度不足不产出 ended",len(e)==0,f"got {len(e)}")
+            if case=="S26":
+                # ---- S26 补强（P2-01 定向回归的前置条件）----
+                # 原断言只证明"没有 ended"，若整条阶段链未能建立 sustained，
+                # 同样会因为没有 ended 而通过。故必须先证明 sustained 确实存在，
+                # 再证明 ended 不存在，并在同一份输出内做归属与计数交叉校验。
+                p=[x for x in c if x["eventType"]=="possible_contact"]
+                s=[x for x in c if x["eventType"]=="sustained_proximity_candidate"]
+                ck(case,"前置:sustained 已建立",len(s)==1,f"got {len(s)}")
+                ck(case,"前置:possible 阶段记录存在",
+                   len(p)==1 and p[0]["isStageRecord"]=="true" and p[0]["closeReason"]=="upgraded",
+                   str([(x["closeReason"],x["isStageRecord"]) for x in p]))
+                if s and p:
+                    # 归属校验：区间/帧数/pair/父事件必须与 S26 自身输入（0.00~1.00 五帧）吻合
+                    ck(case,"sustained 归属本用例 pair",s[0]["pairKey"]=="1-2",s[0]["pairKey"])
+                    ck(case,"sustained 区间=本用例 0.00~1.00",
+                       near(s[0]["startActualTime"],0.00) and near(s[0]["endActualTime"],1.00),
+                       f"{s[0]['startActualTime']}~{s[0]['endActualTime']}")
+                    ck(case,"sustained frames=5",s[0]["frames"]=="5",s[0]["frames"])
+                    ck(case,"sustained 父事件=本用例 possible",
+                       s[0]["parentEventId"]==p[0]["eventId"],
+                       f"parent={s[0]['parentEventId']} possible={p[0]['eventId']}")
+                    # 退出证据必须真实产生（2 个确认点均为 distance 失败），否则测不到 0.20s 门槛
+                    ck(case,"退出确认点已成立",
+                       s[0]["exitConfirmFrames"]=="2" and s[0]["exitReason"]=="distance",
+                       f"{s[0]['exitConfirmFrames']}/{s[0]['exitReason']}")
+                ck(case,"pair 1-2 无 ended",
+                   len([x for x in c if x["eventType"]=="proximity_candidate_ended" and x["pairKey"]=="1-2"])==0,
+                   str([(x["pairKey"],x["startActualTime"]) for x in e]))
+                # 输出溯源：文件由本次运行写入 + stdout 计数与 CSV 行数一致
+                f26=os.path.join(ROOT,"S26_out","events_p2.csv")
+                ck(case,"输出文件由本次运行生成",
+                   os.path.exists(f26) and os.path.getmtime(f26)>=T_SUITE_START-1e-3,f26)
+                ck(case,"stdout 计数与 CSV 一致",
+                   "sustained_proximity_candidate=1" in r.stdout and "p2Ended=0" in r.stdout,
+                   r.stdout.split("p2EventsTotal=")[-1].split("\n")[0][:90] if "p2EventsTotal=" in r.stdout else "no p2EventsTotal")
         else:
             ok = len(e)==1 and near(e[0]["startActualTime"],exp[0]) and near(e[0]["endActualTime"],exp[1])
             ck(case,f"ended 区间应为 {exp}",ok,
