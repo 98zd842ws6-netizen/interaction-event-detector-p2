@@ -174,7 +174,8 @@ class Store:
           - cancel_requested on a recovered running task -> INTERRUPTED as well.
         """
         result = {"queued": 0, "interrupted": 0, "kept_running": 0, "details": []}
-        for rec in self.by_state([TaskState.QUEUED, TaskState.STARTING, TaskState.RUNNING]):
+        for rec in self.by_state([TaskState.QUEUED, TaskState.STARTING,
+                                  TaskState.RUNNING, TaskState.TERMINATING]):
             if rec.state == TaskState.QUEUED:
                 result["queued"] += 1
                 self.event(rec.attempt_id, rec.job_id, "recover", "queued kept")

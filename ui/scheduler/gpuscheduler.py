@@ -101,6 +101,13 @@ class Scheduler:
                                             name="sched-dispatch", daemon=True)
         self._watchdog = threading.Thread(target=self._watch_loop,
                                           name="sched-watchdog", daemon=True)
+        active_before = self.store.by_state([TaskState.STARTING, TaskState.RUNNING,
+                                             TaskState.TERMINATING])
+        self._recovery_blocked = bool(active_before)
+        self._blocked_reason = (
+            "scheduler restarted with an unresolved attempt; no trustworthy exit "
+            "evidence (Phase 1 single-process custody). Manual reset required."
+            if active_before else "")
         self._recovery = self.store.recover()
         # Re-queue only QUEUED records; STARTING/RUNNING were marked INTERRUPTED.
         for rec in self.store.by_state([TaskState.QUEUED]):
@@ -166,6 +173,9 @@ class Scheduler:
             return self._err(f"validation failed: {exc}")
         except Exception as exc:
             return self._err(f"validation error: {exc}")
+
+        if self._recovery_blocked and req.operation in ("render", "serve_start"):
+            return self._err("recovery blocked: " + self._blocked_reason)
 
         # R1: reject a channel that cannot actually run, before touching the DB,
         # so no permanent "queued" record can be created for it.
@@ -280,6 +290,9 @@ class Scheduler:
                 "serve_owner": self._serve_owner.summary() if self._serve_owner else None,
                 "serve_session_id": self._serve_session_id,
                 "recovery": self._recovery,
+                "recovery_state": "BLOCKED" if self._recovery_blocked else "NORMAL",
+                "gpu_tasks_enabled": not self._recovery_blocked,
+                "blocked_reason": self._blocked_reason,
                 "supported_operations": supported_operations(),
                 "channels": {op: _channel_name(op) for op in supported_operations()},
                 "tela_path": str(self._tela_path()),
@@ -516,6 +529,7 @@ class Scheduler:
                     self._release_slot(att, TaskState.CANCELLED,
                                        error="cancelled via watchdog", returncode=-1)
                 else:
+                    att.snapshot_known()
                     rc = att.poll()
                     if rc is None:
                         elapsed = time.time() - att.launched_at
@@ -567,9 +581,12 @@ class Scheduler:
             att.log.join()
         tail = (att.log.tail_text(30) if att.log else "") or tail_of_file(att.log_path, 30)
 
-        n = att.jp.active_processes() if att.jp else 0
+        ok_active, n = att.jp.active_processes() if att.jp else (True, 0)
+        if not ok_active:
+            n = -1
         if n == 0:
-            rep = att.jp.normal_exit_report() if att.jp else TerminationReport(
+            att.snapshot_known(force=True)
+            rep = att.jp.normal_exit_report(att.known_set) if att.jp else TerminationReport(
                 confirmed=True, mode="normal_exit", active_processes=0,
                 direct_child_exit=rc)
             att.exit_report = rep
@@ -629,6 +646,8 @@ class RunningAttempt:
         self.exit_report: Optional[TerminationReport] = None
         self.released = False
         self.terminating = False
+        self.known_set: Dict[int, str] = {}
+        self._last_snapshot = 0.0
         self.launch_error = ""
         self.traceback_text = ""
 
@@ -739,13 +758,8 @@ class RunningAttempt:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             strict_suspend=True,
         )
-        if self.jp.strict_suspend is not True:      # defensive, cannot be True=False
-            self.launch_error = "strict custody not active"
-            self._startup_report(self.launch_error)
-            return False
-
         try:
-            self.jp.start()   # strict custody or CustodyError -> fail closed
+            self.jp.start()   # JobList custody or CustodyError -> fail closed
         except CustodyError as exc:
             rep = self.jp.last_report
             if rep is None:
@@ -755,6 +769,12 @@ class RunningAttempt:
             self.launch_error = f"custody failed: {exc}"
             self.sched.store.event(self.attempt_id, self.job_id,
                                    "custody_failed", " | ".join(self.jp.trace[-6:]))
+            return False
+
+        if not self.jp.membership_verified:
+            rep = self.jp.cancel(timeout_s=3.0, known_set=self.known_set)
+            self.exit_report = rep
+            self.launch_error = "joblist membership not verified at creation"
             return False
 
         self.log = SinglePipeLog(self.jp.proc, self.log_path)
@@ -771,6 +791,22 @@ class RunningAttempt:
     def poll(self) -> Optional[int]:
         return self.jp.poll() if self.jp else None
 
+    def snapshot_known(self, force: bool = False) -> None:
+        """Record every PID ever seen in the job (R5 C3 input), at most 1/s."""
+        if not self.jp:
+            return
+        now = time.time()
+        if not force and (now - self._last_snapshot) < 1.0:
+            return
+        self._last_snapshot = now
+        ok, pids = self.jp.pid_list()
+        if not ok:
+            return
+        for pid in pids:
+            if pid not in self.known_set:
+                from .jobobject import process_creation_time
+                self.known_set[pid] = process_creation_time(pid) or ""
+
     def terminate(self, timeout_s: float = 8.0) -> TerminationReport:
         """Terminate with confirmation. Idempotent: the first report wins."""
         self.terminating = True
@@ -778,7 +814,7 @@ class RunningAttempt:
             return self.exit_report
         self.terminated = True
         if self.jp is not None:
-            rep = self.jp.cancel(timeout_s=timeout_s)
+            rep = self.jp.cancel(timeout_s=timeout_s, known_set=self.known_set)
         else:
             rep = TerminationReport(
                 confirmed=True, mode="startup_failure", job_terminate_ok=None,
@@ -788,6 +824,8 @@ class RunningAttempt:
         return rep
 
     def close(self) -> None:
+        if self.log:
+            self.log.stop()
         if self.jp:
             self.jp.close()
         if self.log:

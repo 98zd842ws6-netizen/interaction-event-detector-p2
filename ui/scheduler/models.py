@@ -29,6 +29,7 @@ class TaskState(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    TERMINATING = "terminating"     # non-terminal: waiting for confirmed tree exit
     INTERRUPTED = "interrupted"      # set on recovery when process identity no longer valid
 
 

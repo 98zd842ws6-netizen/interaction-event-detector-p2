@@ -193,14 +193,7 @@ class _SpyK32:
 
 
 def w5_strict_custody_end_to_end():
-    """Real OS: CreateProcessW(SUSPENDED) -> assign -> ResumeThread -> kill.
-
-    This is the R3 claim, measured on the real kernel with a real child:
-      * at AssignProcessToJobObject the child must not have executed (no marker)
-      * at ResumeThread it still must not have executed
-      * output appears only after the resume
-      * cancel() returns a fully confirmed TerminationReport
-    """
+    """Real OS, Phase 1: joblist custody (no suspend, no Assign, no Resume)."""
     with tempfile.TemporaryDirectory() as td:
         mark = os.path.join(td, "marker.txt")
         code = (
@@ -209,51 +202,26 @@ def w5_strict_custody_end_to_end():
             "print('MARK_WRITTEN',flush=True)\n"
             "time.sleep(5)\n"
         )
-        real_k32 = jo.k32
-        spy = {"marker_at_assign": None, "marker_at_resume": None,
-               "assign_calls": 0, "resume_calls": 0}
-
-        def assign_hook(h_job, h_proc):
-            spy["assign_calls"] += 1
-            spy["marker_at_assign"] = os.path.exists(mark)
-            return real_k32.AssignProcessToJobObject(h_job, h_proc)
-
-        def resume_hook(h_thread):
-            spy["resume_calls"] += 1
-            spy["marker_at_resume"] = os.path.exists(mark)
-            return real_k32.ResumeThread(h_thread)
-
-        jo.k32 = _SpyK32(real_k32, {"AssignProcessToJobObject": assign_hook,
-                                    "ResumeThread": resume_hook})
         jp = None
         try:
             jp = jo.JobProcess([sys.executable, "-c", code], cwd=str(UI),
-                               env=os.environ.copy(),
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                               env=os.environ.copy())
             jp.start()
             line = jp.proc.stdout.readline().decode("utf-8", "replace").strip()
-            marker_after_resume = os.path.exists(mark)
+            in_job = ctypes.create_string_buffer(4)
+            ok_in = jo.k32.IsProcessInJob(jp.h_proc, jp.h_job,
+                                          ctypes.cast(in_job, ctypes.POINTER(jo.wintypes.BOOL)))
+            active_ok, active = jp.active_processes()
             rep = jp.cancel(timeout_s=6)
-            time.sleep(0.3)
-            size1 = os.path.getsize(mark) if os.path.exists(mark) else 0
-            time.sleep(0.4)
-            size2 = os.path.getsize(mark) if os.path.exists(mark) else 0
-            ok = (jp.custody_ok
-                  and spy["marker_at_assign"] is False
-                  and spy["marker_at_resume"] is False
-                  and marker_after_resume
+            ok = (jp.custody_ok and jp.membership_verified
                   and line == "MARK_WRITTEN"
-                  and rep.confirmed and all(rep.checks.values())
-                  and size1 == size2)
-            rec("W5 strict custody: suspended at assign, runs only after resume, "
-                "termination confirmed", ok,
-                f"assign_calls={spy['assign_calls']} resume_calls={spy['resume_calls']} "
-                f"marker@assign={spy['marker_at_assign']} "
-                f"marker@resume={spy['marker_at_resume']} "
-                f"marker_after_resume={marker_after_resume} first_line={line!r} "
+                  and bool(ok_in) and bool(active_ok) and active >= 1
+                  and rep.confirmed and all(rep.checks.values()))
+            rec("W5 joblist custody: in job at creation, E1 confirmed", ok,
+                f"custody_ok={jp.custody_ok} membership={jp.membership_verified} "
+                f"first_line={line!r} is_in_job={bool(ok_in)} active_at_start={active} "
                 f"report=[{rep.summary()}] checks={rep.checks}")
         finally:
-            jo.k32 = real_k32
             if jp is not None:
                 jp.close()
 

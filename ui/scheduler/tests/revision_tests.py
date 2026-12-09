@@ -450,27 +450,19 @@ def t_r2_4_orphan_grandchild():
 
 # ---- T-R3 ----------------------------------------------------------------
 
-def t_r3_1_suspended_then_resume():
-    """marker must not exist when assign/resume happen; visible only after."""
+def t_r3_1_joblist_membership():
+    """Phase 1: child is in the job at creation; no Assign, no Resume."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         mark = os.path.join(td, "marker.txt")
-        spy = {"marker_at_assign": None, "marker_at_resume": None,
-               "assign_calls": 0, "resume_calls": 0}
+        spy = {"assign_calls": 0, "resume_calls": 0}
         real_assign = jo.k32.AssignProcessToJobObject
-        real_resume = jo.k32.ResumeThread
+        real_resume = getattr(jo.k32, "ResumeThread", None)
 
         def assign_hook(h_job, h_proc):
             spy["assign_calls"] += 1
-            spy["marker_at_assign"] = os.path.exists(mark)
             return real_assign(h_job, h_proc)
 
-        def resume_hook(h_thread):
-            spy["resume_calls"] += 1
-            spy["marker_at_resume"] = os.path.exists(mark)
-            return real_resume(h_thread)
-
-        install_k32({"AssignProcessToJobObject": assign_hook,
-                     "ResumeThread": resume_hook})
+        install_k32({"AssignProcessToJobObject": assign_hook})
         orig = patch_builder(lambda req: cli_built(req, beat_writer(mark, 6.0)))
         try:
             s = new_sched(td)
@@ -483,16 +475,11 @@ def t_r3_1_suspended_then_resume():
             frozen1 = os.path.getsize(mark) if os.path.exists(mark) else 0
             time.sleep(0.6)
             frozen2 = os.path.getsize(mark) if os.path.exists(mark) else 0
-            ok = (spy["assign_calls"] == 1 and spy["resume_calls"] == 1
-                  and spy["marker_at_assign"] is False
-                  and spy["marker_at_resume"] is False
-                  and grew > 0 and frozen1 == frozen2
-                  and cr.get("exit_confirmed") is True)
-            record("T-R3-1 assign happens while suspended; output only after "
-                   "ResumeThread", ok,
-                   f"assign_calls={spy['assign_calls']} resume_calls="
-                   f"{spy['resume_calls']} marker@assign={spy['marker_at_assign']} "
-                   f"marker@resume={spy['marker_at_resume']} grew={grew} "
+            ok = (spy["assign_calls"] == 0 and grew > 0
+                  and frozen1 == frozen2 and cr.get("exit_confirmed") is True)
+            record("T-R3-1 [rewritten for JobList] child in job at creation, "
+                   "no Assign/Resume", ok,
+                   f"assign_calls={spy['assign_calls']} grew={grew} "
                    f"frozen={frozen1}/{frozen2} confirmed={cr.get('exit_confirmed')}")
             s.shutdown()
         finally:
@@ -500,57 +487,40 @@ def t_r3_1_suspended_then_resume():
             restore_k32()
 
 
-def t_r3_2_assign_failure():
-    """Assign FALSE: never resumed, no marker, CustodyError, task FAILED."""
+def t_r3_2_custody_failure():
+    """Phase 1: a creation failure (bad executable) fails closed, no residue."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         mark = os.path.join(td, "marker.txt")
-        spy = {"resume_calls": 0, "assign_calls": 0}
-        real_resume = jo.k32.ResumeThread
-
-        def resume_hook(h_thread):
-            spy["resume_calls"] += 1
-            return real_resume(h_thread)
-
-        install_k32({"AssignProcessToJobObject": lambda h_job, h_proc: 0,
-                     "ResumeThread": resume_hook})
-        created = []
-        real_jp = gs.JobProcess
-
-        class Spy(real_jp):
-            def __init__(self, *a, **k):
-                super().__init__(*a, **k)
-                created.append(self)
-
-        gs.JobProcess = Spy
-        orig = patch_builder(lambda req: cli_built(req, marker_once(mark)))
+        orig = patch_builder(lambda req: cli_built(
+            req, ["__definitely_not_an_exe__.xyz"]))
+        s = None
         try:
             s = new_sched(td)
             a1 = s.submit({"operation": "render", "params": {"prompt": "x"}})["attempt_id"]
             assert wait_until(lambda: task(s, a1).state in ("failed", "success"), 20)
             rec1 = task(s, a1)
-            pid = created[0].pid if created else 0
-            time.sleep(0.4)
             ok = (rec1.state == "failed" and "custody failed" in rec1.error
-                  and spy["resume_calls"] == 0
-                  and not os.path.exists(mark)
-                  and not pid_alive(pid))
-            record("T-R3-2 AssignProcessToJobObject FALSE -> fail closed, no "
-                   "ResumeThread, no marker", ok,
+                  and not os.path.exists(mark))
+            record("T-R3-2 [rewritten for JobList] creation failure -> fail "
+                   "closed, no marker", ok,
                    f"state={rec1.state} error={rec1.error[:150]} "
-                   f"resume_calls={spy['resume_calls']} marker_exists="
-                   f"{os.path.exists(mark)} pid={pid} alive={pid_alive(pid)}")
-            s.shutdown()
+                   f"marker_exists={os.path.exists(mark)}")
         finally:
             restore_builder(orig)
-            gs.JobProcess = real_jp
-            restore_k32()
+            if s:
+                s.shutdown()
 
 
 def t_r3_3_no_racy_fallback():
-    """Production path is strict; the racy mode must not appear in the scheduler."""
+    """Phase 1: production uses JobList only; no suspend/Assign/Resume."""
     src = (Path(gs.__file__)).read_text(encoding="utf-8")
-    default_ok = jo.JobProcess(["x"], cwd="", env={}).strict_suspend is True
-    bad_default = jo.JobProcess(["x"], cwd="", env={}, strict_suspend=False).strict_suspend
+    src_jo = (Path(jo.__file__)).read_text(encoding="utf-8")
+    no_suspend = ("CREATE_SUSPENDED =" not in src_jo
+                  and "CREATE_SUSPENDED|" not in src_jo
+                  and "subprocess.Popen(" not in src_jo)
+    no_assign = "AssignProcessToJobObject(" not in src_jo.replace(
+        "k32.AssignProcessToJobObject.argtypes", "").replace(
+        "k32.AssignProcessToJobObject.restype", "")
     created = []
     real_jp = gs.JobProcess
 
@@ -566,17 +536,13 @@ def t_r3_3_no_racy_fallback():
             s = new_sched(td)
             a1 = s.submit({"operation": "render", "params": {"prompt": "x"}})["attempt_id"]
             assert wait_until(lambda: task(s, a1).state == "running", 15)
-            runtime_strict = bool(created) and all(p.strict_suspend is True for p in created)
-            ok = (default_ok and bad_default is False and runtime_strict
-                  and "strict_suspend=True" in src
-                  and "strict_suspend=False" not in src
-                  and "NONSTRICT" not in src)
-            record("T-R3-3 strict custody is the only scheduler mode (no racy "
-                   "fallback)", ok,
-                   f"default={default_ok} explicit_false={bad_default} "
-                   f"runtime_strict={runtime_strict} "
-                   f"src_has_strict_true={'strict_suspend=True' in src} "
-                   f"src_has_false={'strict_suspend=False' in src}")
+            runtime_ok = bool(created) and all(p.membership_verified for p in created)
+            ok = (no_suspend and no_assign and runtime_ok
+                  and "joblist" in src_jo.lower())
+            record("T-R3-3 [rewritten for JobList] production is joblist-only "
+                   "(no suspend/Assign/Resume)", ok,
+                   f"src_no_suspend={no_suspend} src_no_assign={no_assign} "
+                   f"runtime_membership={runtime_ok}")
             s.shutdown()
     finally:
         restore_builder(orig)
@@ -814,8 +780,8 @@ def main():
         t_r2_2_timeout_path,
         t_r2_3_terminate_failure_injection,
         t_r2_4_orphan_grandchild,
-        t_r3_1_suspended_then_resume,
-        t_r3_2_assign_failure,
+        t_r3_1_joblist_membership,
+        t_r3_2_custody_failure,
         t_r3_3_no_racy_fallback,
         t_r4_1_serve_readiness_gate,
         t_r4_2_serve_readiness_timeout,
