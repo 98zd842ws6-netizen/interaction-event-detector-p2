@@ -167,6 +167,42 @@ class Scheduler:
         self._guardian = client
         return client
 
+    def emergency_stop(self, reason: str = "shutdown") -> None:
+        """Release GPU now: terminate running trees, release guardian, close handles.
+
+        Called from the console-control handler when the CMD window is closed or
+        Ctrl+C is pressed, so VRAM is freed deliberately instead of relying on
+        process teardown.
+        """
+        att = self._running
+        if att is None:
+            return
+        try:
+            if att.jp is not None:
+                rep = att.jp.cancel(timeout_s=3.0, known_set=att.known_set)
+                att.exit_report = rep
+                self.store.event(att.attempt_id, att.job_id,
+                                 "console_exit_cleanup", rep.summary())
+            g = self._guardian
+            if g is not None:
+                try:
+                    g.release(att.attempt_id, path="terminated")
+                except Exception:
+                    pass
+        except Exception as exc:
+            try:
+                self.store.event(att.attempt_id, att.job_id,
+                                 "console_exit_cleanup_failed", str(exc)[:200])
+            except Exception:
+                pass
+        finally:
+            try:
+                if att.jp is not None:
+                    att.jp.close()
+            except Exception:
+                pass
+            att.released = True
+
     # ---- public API ------------------------------------------------------
 
     def start(self) -> None:
@@ -1182,6 +1218,38 @@ class Handler(BaseHTTPRequestHandler):
         return self._send({"ok": False, "error": "not found"}, 404)
 
 
+def install_console_handler(sched: "Scheduler") -> bool:
+    """Free the GPU when the console window closes or Ctrl+C/Ctrl+Break is hit."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        HANDLER = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+        CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN = 0, 1, 2, 5, 6
+        done = {"flag": False}
+
+        def _handler(event: int) -> bool:
+            if event in (CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN):
+                if not done["flag"]:
+                    done["flag"] = True
+                    try:
+                        print("[scheduler] console exit: terminating GPU work ...",
+                              flush=True)
+                        sched.emergency_stop("console_exit")
+                        print("[scheduler] GPU work released", flush=True)
+                    except Exception as exc:
+                        print(f"[scheduler] cleanup error: {exc}", flush=True)
+                return True
+            return False
+
+        cb = HANDLER(_handler)
+        k32.SetConsoleCtrlHandler.argtypes = [HANDLER, wintypes.BOOL]
+        k32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+        ok = bool(k32.SetConsoleCtrlHandler(cb, True))
+        globals()["_CONSOLE_HANDLER_REF"] = cb   # keep the callback alive
+        return ok
+    except Exception:
+        return False
+
+
 def _open_browser_when_ready(host: str, port: int, timeout: float = 12.0) -> None:
     """Open the UI only after OUR service answers /health on that port."""
     import webbrowser
@@ -1222,6 +1290,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         sched.store.close()
         return 2
     sched.start()
+    install_console_handler(sched)
     if not args.no_browser:
         threading.Thread(target=_open_browser_when_ready, args=(HOST, args.port),
                          name="open-ui", daemon=True).start()
