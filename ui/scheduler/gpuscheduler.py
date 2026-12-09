@@ -583,7 +583,7 @@ class Scheduler:
             # (a) the single active inference slot
             with self._lock:
                 att = self._running
-            if att and not att.released and not att.terminating:
+            if att and not att.released and not att.terminating and att.launch_done:
                 rec = self.store.get(att.attempt_id)
                 if rec and rec.cancel_requested:
                     att.terminating = True
@@ -648,6 +648,15 @@ class Scheduler:
         ok_active, n = att.jp.active_processes() if att.jp else (True, 0)
         if not ok_active:
             n = -1
+        if n != 0:
+            # Drain grace: after the direct child exits, GPU/ffmpeg helpers may
+            # still be finishing. Wait (bounded) for the tree to empty before
+            # declaring residual processes; the safety rule is unchanged.
+            drain_deadline = time.time() + 5.0
+            while n != 0 and time.time() < drain_deadline:
+                time.sleep(0.2)
+                ok_active, n = (att.jp.active_processes()
+                                if att.jp else (True, 0))
         if n == 0:
             att.snapshot_known(force=True)
             rep = att.jp.normal_exit_report(att.known_set) if att.jp else TerminationReport(
@@ -713,6 +722,7 @@ class RunningAttempt:
         self.known_set: Dict[int, str] = {}
         self._last_snapshot = 0.0
         self.witnessed = False
+        self.launch_done = False
         self.launch_error = ""
         self.traceback_text = ""
 
@@ -754,6 +764,7 @@ class RunningAttempt:
         return rep
 
     def launch(self) -> bool:
+        self.launched_at = time.time()
         try:
             built = validate_and_build(self.req)
         except Exception as exc:
@@ -856,6 +867,10 @@ class RunningAttempt:
                 return False
             self.witnessed = True
 
+        if self.exit_report is not None:
+            self.jp.close()
+            return False
+
         self.log = SinglePipeLog(self.jp.proc, self.log_path)
         self.log.start()
         self.launched_at = time.time()
@@ -864,6 +879,7 @@ class RunningAttempt:
                                    proc_creation_time=self.jp.creation_time)
         self.sched.store.event(self.attempt_id, self.job_id, "launched",
                                " ".join(self.jp.trace))
+        self.launch_done = True
         return True
 
     # -- observation / termination ----------------------------------------
