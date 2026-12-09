@@ -298,43 +298,55 @@ k32.GetProcessTimes.argtypes = [wintypes.HANDLE,
 
 ---
 
-## 12. 实施期修正记录（重要：与原始设计 §4/§6 的差异）
+## 12. 实施期修正记录（B1 修订后重写）
 
-> 本节在代码编写**之后**追加，如实记录实施中发现的环境事实与设计调整。C师 审查时请以本节为准。
+> 本节在 B1 三阻断问题修订（R1/R2/R3）之后重写。
+> **作废声明**：修订前的 §12.2 曾把「`Popen` 先运行、随后 `AssignProcessToJobObject`」描述为「微软官方模式 / 风险可接受」。该表述**不再成立**——创建到入 Job 之间存在真实竞态窗口（进程可在此窗口内派生子进程、打开 GPU），不能称为完全可靠托管。现行实现见 §12.2。
 
-### 12.1 发现：挂起-恢复 API 在本执行环境受限
-
-按原设计实现 `CREATE_SUSPENDED → Toolhelp32Snapshot 找线程 → OpenThread → ResumeThread` 后，实测发现：
+### 12.1 环境事实（本机实测，Windows 11 22631，非管理员会话）
 
 | API | 结果 | 证据 |
 | --- | --- | --- |
-| `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` | ❌ 返回句柄但 `Thread32First` 失败，GetLastError=18 (ERROR_NO_MORE_FILES)，枚举 0 个线程 | 独立探测脚本，`SNAPPROCESS` 却正常 |
-| `NtResumeProcess` | ❌ 返回 `0xC0000022` (STATUS_ACCESS_DENIED)，进程仍挂起 | 直接调用测试 |
-| `_winapi.CreateProcess` 取主线程句柄 + `ResumeThread` | ✅ 可用（prev=1，进程 exitcode=0） | 独立探测 |
-| `Popen` 正常启动 → `AssignProcessToJobObject` | ✅ 完全可用，单管道读到输出，`TerminateJobObject` 生效 | 独立探测 |
+| `CreateProcessW(CREATE_SUSPENDED)` | ✅ 成功，进程挂起后不执行用户代码 | W5 / T-R3-1：入 Job 时 marker 不存在 |
+| `AssignProcessToJobObject`（挂起态） | ✅ 返回 TRUE | W5：`marker@assign=False` |
+| `ResumeThread`（线程句柄来自 `CreateProcessW`） | ✅ 返回前挂起计数 1，进程随后运行 | W5：`prev=1`，之后才写出 marker |
+| `TerminateJobObject` + 四重确认 | ✅ 全部可观测 | W5：job_terminate_ok=True、job_wait=0、active=0、exit≠259 |
+| `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` + `Thread32First` | ❌ 返回 err 18，枚举 0 个线程 | W4（该辅助函数已不再被 `start()` 使用） |
+| `NtResumeProcess` | ❌ 返回 `0xC0000022` (STATUS_ACCESS_DENIED) | B1 期探测 |
 
-**判断**：本执行的沙箱环境限制了线程枚举/跨进程恢复类 API。这是**环境限制**，不是 Windows 11 本身的限制——但无法在本轮证明真实桌面环境（晨宝双击 bat 的场景）一定支持，故不能默认依赖。
+**结论**：原设计依赖的 Toolhelp 取线程句柄这条路在本机不可用，但 `CreateProcessW` 直接返回主线程句柄，因此**严格挂起模式本身可以在本机真正实现**——不需要放弃严格模式，只需要换实现路径（由 `_winapi` 探测得到验证）。
 
-### 12.2 决策：双模式，默认非挂起 + 严格模式可选
+### 12.2 决策：严格模式是唯一 GPU 托管模式（fail closed，不降级）
 
-`jobobject.py::JobProcess.start()` 改为两种模式：
+`jobobject.py::JobProcess.start()` 只有一个生产路径，顺序固定：
 
-- **默认 `strict_suspend=False`**：`Popen`（保留 stderr=STDOUT 单管道）→ 立即 `AssignProcessToJobObject`。这是微软文档的官方模式：进程加入 Job 后，其派生子进程默认在同一 Job（不设 BREAKAWAY），整树由 `KILL_ON_JOB_CLOSE` 覆盖。竞态窗口（创建到加入 Job 之间）内进程尚未发起 GPU 推理，风险可接受。
-- **可选 `strict_suspend=True`**：原设计的挂起→加入→恢复路径，彻底消除竞态窗口。若本环境或任何环境在此路径失败 → **fail closed（杀进程、任务失败），绝不静默降级为默认模式**。
+```
+CreateProcessW(CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT)
+  → CreateJobObjectW
+  → SetInformationJobObject(KILL_ON_JOB_CLOSE)
+  → QueryInformationJobObject 读回校验
+  → AssignProcessToJobObject(hJob, hProcess)      # 此时进程仍挂起
+  → ResumeThread(hThread)                         # 必须是来自 CreateProcessW 的句柄
+  → GetProcessTimes 记录身份 → custody_ok = True
+```
 
-两个模式都满足 C师 的核心不变量：**加入 Job 失败就绝不运行**；`KILL_ON_JOB_CLOSE` 保证整树清理。
+- 任一步失败：`TerminateJobObject` + `TerminateProcess` + `WaitForSingleObject` + 关闭全部句柄 → 抛 `CustodyError`，任务 `FAILED`。**绝不 resume、绝不降级为非挂起模式、绝不继续调度下一任务。**
+- 原 `Toolhelp32Snapshot → OpenThread → ResumeThread` 路径已删除；`_main_thread_id()` 仅作为诊断辅助保留，不被 `start()` 调用。
+- `strict_suspend` 默认 `True`；`gpuscheduler.py` 的 `RunningAttempt.launch()` 显式传 `strict_suspend=True` 并断言。非严格模式只允许测试辅助代码显式开启（trace 打 `NONSTRICT`），生产路径禁用。
 
 ### 12.3 诚实声明
 
-- 本轮**未启用**严格挂起模式（因本环境不可用），默认模式的可信度来自 W1/W2 实机验证。
-- **不声称**严格挂起模式在本机通过；它在支持的桌面环境上应可用，但需另行验证。
-- **不声称**这是原设计 §6 的逐字实现——这是基于环境事实的等效调整，核心安全属性不变。
+- 严格模式在本机**已端到端实测通过**（W5 / T-R3-1 / T-R3-2）：挂起期间无用户代码输出、入 Job 后才恢复、入 Job 失败则永不恢复且无残留进程。
+- **未验证**：真实 `tela.exe` 在 Job 托管下的 CUDA 上下文释放、长时间运行的内存/句柄表现。这些属于 B2 / 实机生成阶段，本轮不做、不声称。
+- 「桌面双击 bat」的具体会话未专门复测；但本轮全部验证都是**真实 Windows 内核 + 真实进程**（只有被托管的子进程是假进程），不是模拟。
 
-### 12.4 实机验证补强（见 windows_realtime_validation.py）
+### 12.4 实机验证补强（见 `tests/windows_realtime_validation.py`）
 
 - **W1**：真实父+子进程在 Job 中，`TerminateJobObject` → 子进程死亡（`child_alive=False`），心跳停止。
-- **W2**：用 `taskkill /F` 强杀托管者模拟崩溃 → 子进程被内核自动清理（`alive=False`）。**这是崩溃恢复的内核级证据**，不依赖 Python finally。
+- **W2**：用 `taskkill /F` 强杀托管者模拟崩溃 → 子进程被内核自动清理（`alive=False`），心跳冻结。**内核级证据**，不依赖 Python finally。
+  - 计时说明：子进程每 0.2s 写一次心跳，`taskkill` 启动期间可能恰好写入一次；因此判定标准是「kill 之后心跳冻结（mid==after）+ 子进程已死」，而不是「字节数完全不变」。
 - **W3**：进程创建时间身份稳定，伪造的 creation time 被拒绝。
-- **W4**：如实记录挂起/恢复 API 在本机不可用。
+- **W4**：如实记录 Toolhelp 线程枚举在本机受限；并说明严格路径已改用 `CreateProcessW` 的线程句柄，不再依赖它。
+- **W5**：严格托管端到端——`marker@assign=False`、`marker@resume=False`、resume 后才出现输出、`cancel()` 返回四重确认报告。
 
-结论：进程树托管与崩溃清理这两项 C师 最关心的能力，在**真实 Windows 内核 + 真实进程**上得到验证；但**真实 Tela 生成在托管下的行为仍属 B2 / 实机生成阶段**，本轮未测、不声称。
+结论：进程树托管、崩溃清理、严格挂起托管三项，均在**真实 Windows 内核 + 真实进程**上验证；**真实 Tela 生成在托管下的行为仍属 B2**，本轮未测、不声称。

@@ -6,3 +6,4 @@ __pycache__/
 *.log
 tests/sim_results*.json
 tests/windows_validation_results.json
+tests/revision_results.json
