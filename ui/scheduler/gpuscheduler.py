@@ -1,4 +1,4 @@
-"""GPU Scheduler core service.
+"""GPU Scheduler core service (B1 + revision).
 
 C师 B1 requirements implemented here:
   1. NO submit(cmd). Structured requests only; scheduler validates and builds argv.
@@ -11,17 +11,28 @@ C师 B1 requirements implemented here:
   7. fail closed: no direct-Tela path exists in this module or in client.py.
   8. job_id vs attempt_id separated; retries use a new attempt_id via the same FIFO.
   9. Single-pipe stderr=STDOUT logging with raw bytes + error tail.
+
+Revision invariants (see README_FOR_DEEPSEEK.md):
+  R1  every attempt is dispatched by its explicit ExecChannel; serve_infer would
+      use HTTP only and is rejected while the HTTP transport does not exist.
+  R2  the GPU slot is freed by exactly one function, _release_slot(), and only
+      after the Job tree exit was OBSERVED (TerminationReport.confirmed).
+  R3  JobProcess is always created with strict_suspend=True on this path.
+  §6  serve_start only becomes owner after /health says ready && status==ok;
+      serve_stop is queued as a control task (plan A) instead of killing inline.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import queue
+import socket
+import subprocess
 import sys
 import threading
 import time
 import traceback
+import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,18 +41,49 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .db import Store, params_to_json
-from .jobobject import CustodyError, JobProcess
+from .jobobject import CustodyError, JobProcess, TerminationReport
 from .logutil import SinglePipeLog, tail_of_file
 from .models import (TaskRecord, TaskRequest, TaskState, TERMINAL_STATES, new_id)
 from .timeouts import compute_timeout
-from .whitelist import (LOGS_DIR, PROJECT_ROOT, ValidationError,
-                        validate_and_build, supported_operations)
+from .whitelist import (ExecChannel, LOGS_DIR, PROJECT_ROOT, ValidationError,
+                        assert_channel_invariants, validate_and_build,
+                        supported_operations)
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 
 # Fields that would let a caller smuggle an arbitrary command. Hard-rejected.
 _FORBIDDEN_FIELDS = {"cmd", "command", "argv", "args", "shell", "exe", "script"}
+
+# serve health policy (mirrors ui/longjob.py:203-209,246)
+SERVE_HEALTH_TIMEOUT_S = 180
+SERVE_HEALTH_POLL_S = 0.5
+
+
+# ---- small IO helpers (module level so tests can monkeypatch them) --------
+
+def port_is_listening(host: str, port: int, timeout: float = 0.5) -> bool:
+    """True when something already accepts TCP connections on host:port."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def fetch_serve_health(host: str, port: int, timeout: float = 3.0) -> Optional[Dict[str, Any]]:
+    """GET /health from a serve process. Returns None when unreachable/invalid."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{int(port)}/health",
+                                    timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def serve_health_ready(payload: Optional[Dict[str, Any]]) -> bool:
+    """Same readiness rule the working long-video path already uses."""
+    return bool(payload) and payload.get("ready") is True and payload.get("status") == "ok"
 
 
 class Scheduler:
@@ -80,13 +122,29 @@ class Scheduler:
         self._watchdog.start()
 
     def shutdown(self) -> None:
+        """Stop threads, then terminate every attempt WITH confirmation."""
         self._stop.set()
         with self._cv:
             self._cv.notify_all()
-        # Terminate anything still under custody.
-        for att in [self._running, self._serve_owner]:
-            if att:
-                att.terminate()
+        for t in (self._dispatcher, self._watchdog):
+            if t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=5.0)
+        with self._lock:
+            attempts = [a for a in (self._running, self._serve_owner) if a]
+        for att in attempts:
+            rep = att.exit_report or att.terminate()
+            att.exit_report = rep
+            self.store.event(att.attempt_id, att.job_id, "shutdown_terminate",
+                             rep.summary())
+            if rep.confirmed:
+                att.close()
+            else:
+                # Never claim a clean shutdown we could not prove.
+                self.store.set_state(att.attempt_id, TaskState.FAILED,
+                                     error=f"shutdown: termination unconfirmed: {rep.summary()}",
+                                     returncode=-1)
+                self.store.event(att.attempt_id, att.job_id,
+                                 "shutdown_unconfirmed", rep.summary())
         self.store.close()
 
     def submit(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -109,6 +167,17 @@ class Scheduler:
         except Exception as exc:
             return self._err(f"validation error: {exc}")
 
+        # R1: reject a channel that cannot actually run, before touching the DB,
+        # so no permanent "queued" record can be created for it.
+        if built.channel is ExecChannel.HTTP:
+            return self._err("validation failed: serve_infer HTTP transport not "
+                             "implemented; operation unavailable")
+        if built.channel is ExecChannel.CONTROL and req.operation != "serve_stop":
+            return self._err(f"control channel is reserved; operation rejected: {req.operation}")
+        if req.operation == "serve_infer":
+            # defensive: validate_and_build already refuses this operation
+            return self._err("serve_infer unavailable: HTTP transport not implemented")
+
         timeout_s = compute_timeout(built.operation, req.params, built.timeout_override)
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         log_path = str(LOGS_DIR / f"sched_{req.attempt_id}.log")
@@ -127,8 +196,13 @@ class Scheduler:
             self._queue.append(req)
             self._cv.notify_all()
 
-        return {"ok": True, "attempt_id": req.attempt_id, "job_id": req.job_id,
-                "state": "queued", "queue_position": len(self._queue)}
+        out = {"ok": True, "attempt_id": req.attempt_id, "job_id": req.job_id,
+               "state": "queued", "queue_position": len(self._queue),
+               "channel": built.channel.value}
+        if built.channel is ExecChannel.CONTROL:
+            out["async"] = True
+            out["note"] = "control task queued; poll /api/tasks/<attempt_id>"
+        return out
 
     def status(self, attempt_id: str) -> Dict[str, Any]:
         rec = self.store.get(attempt_id)
@@ -157,41 +231,57 @@ class Scheduler:
 
             att = self._running if self._running and self._running.attempt_id == attempt_id else None
             if att:
-                # Cancel the RUNNING attempt's own process tree ONLY.
-                # If this is a serve inference, the shared serve is untouched.
-                att.terminate()
-                self.store.set_state(attempt_id, TaskState.CANCELLED,
-                                     error="cancelled while running", returncode=-1)
-                self._running = None
-                self._cv.notify_all()
-                return {"ok": True, "state": "cancelled", "phase": "running",
-                        "serve_untouched": att.is_serve_infer}
+                # The canceller owns the release from here on; the watchdog must
+                # not "helpfully" release the slot while termination is pending.
+                att.terminating = True
+
+        if att:
+            # R2: terminate, then release ONLY through _release_slot().
+            rep = att.terminate()
+            ok_release = self._release_slot(
+                att, TaskState.CANCELLED, error="cancelled while running",
+                returncode=-1)
+            return {"ok": True,
+                    "state": "cancelled" if ok_release else "failed",
+                    "phase": "running",
+                    "exit_confirmed": bool(rep and rep.confirmed),
+                    "termination": rep.to_dict() if rep else None,
+                    "serve_untouched": att.is_serve_infer}
 
         return {"ok": True, "note": "cancel flag set", "state": "requested"}
 
     def serve_stop(self) -> Dict[str, Any]:
-        """Stop the shared serve process (only way to kill it)."""
-        with self._lock:
-            att = self._serve_owner
-            self._serve_owner = None
-            self._serve_session_id = ""
-        if att:
-            att.terminate()
-            self.store.event(att.attempt_id, att.job_id, "serve_stop", "owner stopped")
-        return {"ok": True, "stopped": bool(att)}
+        """Plan A: queue an internal control task instead of killing inline.
+
+        The control task runs only when the single GPU slot is free, terminates
+        the owner with R2 confirmation, and clears owner/session only after that
+        confirmation succeeds.
+        """
+        req = TaskRequest(task_type="serve_stop", operation="serve_stop",
+                          params={}, requester="api:serve_stop")
+        res = self.submit(req.to_dict())
+        if res.get("ok"):
+            res["http_status"] = 202
+            res["note"] = "serve_stop queued; poll /api/tasks/<attempt_id>"
+        return res
 
     def state(self) -> Dict[str, Any]:
         with self._lock:
+            running = self._running
             d = {
                 "ok": True,
                 "version": __version__,
                 "concurrency": 1,
                 "queue_length": len(self._queue),
                 "queue": [r.attempt_id for r in list(self._queue)[:20]],
-                "running": self._running.summary() if self._running else None,
+                "running": running.summary() if running else None,
+                "slot_held_unconfirmed": bool(
+                    running and running.released and not running.exit_confirmed),
                 "serve_owner": self._serve_owner.summary() if self._serve_owner else None,
+                "serve_session_id": self._serve_session_id,
                 "recovery": self._recovery,
                 "supported_operations": supported_operations(),
+                "channels": {op: _channel_name(op) for op in supported_operations()},
                 "tela_path": str(self._tela_path()),
             }
         return d
@@ -201,15 +291,39 @@ class Scheduler:
         from .whitelist import TELA_EXE
         return TELA_EXE
 
-    # ---- dispatch --------------------------------------------------------
+    # ---- serve admission ------------------------------------------------
 
     def _serve_conflict(self, req: TaskRequest) -> bool:
-        """CLI fallback is forbidden while a shared serve process is alive."""
+        """CLI fallback is forbidden while a shared serve process is alive.
+
+        serve_infer / serve_stop are never blocked here: serve_infer is refused
+        earlier (HTTP transport missing) and serve_stop is a queued control task.
+        """
         if not self._serve_owner:
             return False
         if req.operation in ("serve_infer", "serve_stop"):
             return False
         return True  # render / serve_start while serve alive -> reject
+
+    def serve_infer_preconditions(self) -> Tuple[bool, str]:
+        """Gate that a future HTTP channel MUST pass before any inference.
+
+        owner exists + owner healthy + session id matches + channel HTTP.
+        B1 has no HTTP transport, so this is currently informational only.
+        """
+        owner = self._serve_owner
+        if not owner:
+            return False, "no serve owner"
+        if not self._serve_session_id:
+            return False, "no serve session id"
+        port = owner.serve_port or 0
+        if not port:
+            return False, "serve owner has no port"
+        if not serve_health_ready(fetch_serve_health(HOST, port)):
+            return False, "serve /health not ready"
+        return True, ""
+
+    # ---- dispatch --------------------------------------------------------
 
     def _dispatch_loop(self) -> None:
         while not self._stop.is_set():
@@ -231,90 +345,264 @@ class Scheduler:
                     self._cv.notify_all()
                     continue
 
-                req = self._queue.popleft()
+                self._queue.popleft()
                 att = RunningAttempt(self, req)
                 self._running = att
 
-            ok = att.launch()
+            try:
+                ok = att.launch()
+            except Exception as exc:            # never let the dispatcher die
+                att.launch_error = f"launch exception: {type(exc).__name__}: {exc}"
+                att.traceback_text = traceback.format_exc()
+                ok = False
+                self.store.event(att.attempt_id, att.job_id, "launch_exception",
+                                 att.launch_error)
+
+            if not ok:
+                self._release_slot(att, TaskState.FAILED,
+                                   error=att.launch_error or "launch failed",
+                                   returncode=-1)
+            elif att.channel is ExecChannel.CONTROL:
+                self._finish_control(att)
+            elif att.is_serve_start:
+                self._finish_serve_start(att)
+            # else: a normal process is RUNNING; the watchdog finishes it.
+
             with self._cv:
-                if not ok:
-                    if self._running is att:
-                        self._running = None
-                elif att.is_serve_start:
-                    # serve is a long-lived process: move it to owner role and
-                    # release the single inference slot immediately. Its actual
-                    # inference requests are separate queued serve_infer tasks.
-                    self._serve_owner = att
-                    self._serve_session_id = new_id("srv_")
-                    self._running = None
                 self._cv.notify_all()
+
+    def _finish_control(self, att: "RunningAttempt") -> None:
+        """Execute a queued serve_stop control task."""
+        with self._lock:
+            owner = self._serve_owner
+        if owner is None:
+            att.exit_report = TerminationReport(
+                confirmed=True, mode="normal_exit", job_terminate_ok=None,
+                active_processes=0, direct_child_exit=0,
+                detail="no serve owner; nothing to stop")
+            self.store.event(att.attempt_id, att.job_id, "serve_stop_noop",
+                             "no serve owner")
+            self._release_slot(att, TaskState.SUCCESS, error="", returncode=0)
+            return
+
+        rep = owner.terminate()              # R2 confirmation, not a bare kill
+        att.exit_report = rep
+        if rep.confirmed:
+            with self._cv:
+                if self._serve_owner is owner:
+                    self._serve_owner = None
+                    self._serve_session_id = ""
+                self._cv.notify_all()
+            self.store.set_state(
+                owner.attempt_id, TaskState.FAILED,
+                error=f"serve stopped by queued control task {att.attempt_id}",
+                returncode=rep.direct_child_exit)
+            self.store.event(owner.attempt_id, owner.job_id, "serve_stop_confirmed",
+                             rep.summary())
+            owner.close()
+            self._release_slot(att, TaskState.SUCCESS, error="", returncode=0)
+        else:
+            self.store.event(owner.attempt_id, owner.job_id,
+                             "serve_stop_unconfirmed", rep.summary())
+            self._release_slot(
+                att, TaskState.FAILED,
+                error=f"serve stop unconfirmed: {rep.summary()}", returncode=-1)
+
+    def _finish_serve_start(self, att: "RunningAttempt") -> None:
+        """Health-gate the serve owner (§6.1). Owner is set only when ready."""
+        if att.exit_report is not None and not att.exit_report.confirmed:
+            # launch() already attempted a confirmed termination and failed.
+            self._release_slot(att, TaskState.FAILED,
+                               error=att.launch_error or "serve launch failed",
+                               returncode=-1)
+            return
+
+        ok, err = self._await_serve_health(att)
+        if ok:
+            with self._cv:
+                self._serve_owner = att
+                self._serve_session_id = new_id("srv_")
+                if self._running is att:
+                    self._running = None
+                att.released = True          # slot handed to the owner role
+                self._cv.notify_all()
+            self.store.set_state(att.attempt_id, TaskState.RUNNING,
+                                 pid=att.jp.pid if att.jp else 0)
+            self.store.event(att.attempt_id, att.job_id, "serve_owner_ready",
+                             f"port={att.serve_port} session={self._serve_session_id}")
+            return
+
+        rep = att.terminate()                # confirmed kill of the half-started serve
+        att.exit_report = rep
+        self.store.event(att.attempt_id, att.job_id, "serve_not_ready",
+                         f"{err}; termination={rep.summary()}")
+        self._release_slot(att, TaskState.FAILED,
+                           error=f"serve not ready: {err}", returncode=-1)
+
+    def _await_serve_health(self, att: "RunningAttempt") -> Tuple[bool, str]:
+        timeout_s = att.health_timeout_s
+        deadline = time.monotonic() + timeout_s
+        last = ""
+        poll = SERVE_HEALTH_POLL_S
+        while time.monotonic() < deadline:
+            rc = att.poll()
+            if rc is not None:
+                return False, f"serve process exited during startup (rc={rc})"
+            payload = fetch_serve_health(HOST, att.serve_port)
+            last = json.dumps(payload, ensure_ascii=False)[:180] if payload else "no response"
+            if serve_health_ready(payload):
+                return True, ""
+            time.sleep(poll)
+        return False, f"/health not ready within {timeout_s}s (last={last})"
+
+    # ---- the single slot-release point (R2) -------------------------------
+
+    def _release_slot(self, att: "RunningAttempt", final_state: TaskState,
+                      *, error: str = "", returncode: Optional[int] = None) -> bool:
+        """The ONLY place that frees the GPU slot.
+
+        Requires an observed, confirmed Job-tree exit. When confirmation is
+        missing the task is FAILED and the slot STAYS OCCUPIED: no next task may
+        start on a GPU the previous process may still be using.
+        """
+        with self._cv:
+            if att.released:
+                return bool(att.exit_confirmed)
+            att.released = True
+
+        rep = att.exit_report
+        confirmed = bool(rep and rep.confirmed)
+        if not confirmed:
+            detail = rep.summary() if rep else "no termination report"
+            self.store.set_state(
+                att.attempt_id, TaskState.FAILED,
+                error=(f"termination unconfirmed: {detail}"
+                       + (f"; context: {error}" if error else "")),
+                returncode=returncode if returncode is not None else -1)
+            self.store.event(att.attempt_id, att.job_id,
+                             "termination_unconfirmed", detail)
+            self.store.event(att.attempt_id, att.job_id, "slot_held",
+                             "GPU slot stays occupied: tree exit was not confirmed")
+            return False
+
+        self.store.set_state(att.attempt_id, final_state, error=error,
+                             returncode=returncode)
+        self.store.event(att.attempt_id, att.job_id, "slot_released", rep.summary())
+        with self._cv:
+            if self._running is att:
+                self._running = None
+            self._cv.notify_all()
+        att.close()
+        return True
+
+    # ---- watchdog --------------------------------------------------------
 
     def _watch_loop(self) -> None:
         while not self._stop.is_set():
             time.sleep(0.25)
+            if self._stop.is_set():
+                return
 
-            # (a) watch the single active inference slot
+            # (a) the single active inference slot
             with self._lock:
                 att = self._running
-            if att:
+            if att and not att.released and not att.terminating:
                 rec = self.store.get(att.attempt_id)
-                if rec and rec.cancel_requested and not att.terminated:
+                if rec and rec.cancel_requested:
+                    att.terminating = True
                     att.terminate()
-                    self.store.set_state(att.attempt_id, TaskState.CANCELLED,
-                                         error="cancelled via watchdog", returncode=-1)
-                    with self._cv:
-                        if self._running is att:
-                            self._running = None
-                        self._cv.notify_all()
-                    att.close()
-                    continue
+                    self.store.event(att.attempt_id, att.job_id, "watchdog_cancel",
+                                     "cancel_requested observed")
+                    self._release_slot(att, TaskState.CANCELLED,
+                                       error="cancelled via watchdog", returncode=-1)
+                else:
+                    rc = att.poll()
+                    if rc is None:
+                        elapsed = time.time() - att.launched_at
+                        if att.timeout_s and elapsed > att.timeout_s:
+                            att.terminating = True
+                            att.terminate()
+                            self._release_slot(
+                                att, TaskState.FAILED,
+                                error=f"timeout after {att.timeout_s}s",
+                                returncode=-1)
+                    else:
+                        self._finish_process(att, rc)
 
-                rc = att.poll()
-                if rc is None:
-                    elapsed = time.time() - att.launched_at
-                    if elapsed > att.timeout_s:
-                        att.terminate()
-                        self.store.set_state(att.attempt_id, TaskState.FAILED,
-                                             error=f"timeout after {att.timeout_s}s",
-                                             returncode=-1)
-                        with self._cv:
-                            if self._running is att:
-                                self._running = None
-                            self._cv.notify_all()
-                        att.close()
-                    continue
-
-                # process finished
-                if att.log:
-                    att.log.join()
-                tail = (att.log.tail_text(30) if att.log else "") or tail_of_file(att.log_path, 30)
-                state = TaskState.SUCCESS if rc == 0 else TaskState.FAILED
-                self.store.set_state(att.attempt_id, state, returncode=rc,
-                                     error="" if rc == 0 else f"exit code {rc}; tail: {tail[-500:]}")
-                with self._cv:
-                    if self._running is att:
-                        self._running = None
-                    self._cv.notify_all()
-                att.close()
-
-            # (b) watch the shared serve process for unexpected exit
+            # (b) the shared serve process: unexpected exit needs confirmation too
             with self._lock:
                 owner = self._serve_owner
             if owner:
-                src = owner.poll()
-                if src is not None:
-                    self.store.event(owner.attempt_id, owner.job_id,
-                                     "serve_unexpected_exit", f"rc={src}")
-                    with self._cv:
-                        if self._serve_owner is owner:
-                            self._serve_owner = None
-                            self._serve_session_id = ""
-                        self._cv.notify_all()
-                    owner.close()
+                rc = owner.poll()
+                if rc is not None:
+                    rep = owner.terminate()
+                    owner.exit_report = rep
+                    if rep.confirmed:
+                        with self._cv:
+                            if self._serve_owner is owner:
+                                self._serve_owner = None
+                                self._serve_session_id = ""
+                            self._cv.notify_all()
+                        self.store.set_state(
+                            owner.attempt_id, TaskState.FAILED,
+                            error=f"serve process exited unexpectedly (rc={rc}); "
+                                  f"tree exit confirmed",
+                            returncode=rc)
+                        self.store.event(owner.attempt_id, owner.job_id,
+                                         "serve_unexpected_exit", rep.summary())
+                        owner.close()
+                    else:
+                        # keep the owner slot blocked: we cannot prove the tree died
+                        self.store.set_state(
+                            owner.attempt_id, TaskState.FAILED,
+                            error=f"serve process exited (rc={rc}); termination "
+                                  f"unconfirmed: {rep.summary()}",
+                            returncode=rc)
+                        self.store.event(owner.attempt_id, owner.job_id,
+                                         "serve_stop_unconfirmed", rep.summary())
+
+    def _finish_process(self, att: "RunningAttempt", rc: int) -> None:
+        """A process that exited on its own still needs a tree-level check."""
+        if att.log:
+            att.log.join()
+        tail = (att.log.tail_text(30) if att.log else "") or tail_of_file(att.log_path, 30)
+
+        n = att.jp.active_processes() if att.jp else 0
+        if n == 0:
+            rep = att.jp.normal_exit_report() if att.jp else TerminationReport(
+                confirmed=True, mode="normal_exit", active_processes=0,
+                direct_child_exit=rc)
+            att.exit_report = rep
+            state = TaskState.SUCCESS if rc == 0 else TaskState.FAILED
+            error = "" if rc == 0 else f"exit code {rc}; tail: {tail[-500:]}"
+            self._release_slot(att, state, error=error, returncode=rc)
+            return
+
+        # Direct child gone but grandchildren still alive: fail closed. Kill the
+        # leftovers and only release the slot once the tree exit is confirmed.
+        rep = att.terminate()
+        att.exit_report = rep
+        self.store.event(att.attempt_id, att.job_id, "orphan_processes",
+                         f"direct child exited rc={rc} but {n} process(es) in job "
+                         f"were still active; termination={rep.summary()}")
+        self._release_slot(
+            att, TaskState.FAILED,
+            error=(f"direct child exited rc={rc} while {n} job process(es) remained "
+                   f"active; leftovers terminated confirmed={rep.confirmed}; "
+                   f"output not trusted. tail: {tail[-300:]}"),
+            returncode=rc)
 
     @staticmethod
     def _err(msg: str, code: int = 400) -> Dict[str, Any]:
         return {"ok": False, "error": msg, "code": code}
+
+
+def _channel_name(operation: str) -> str:
+    from .whitelist import channel_of
+    try:
+        return channel_of(operation).value
+    except ValidationError:
+        return "unmapped"
 
 
 class RunningAttempt:
@@ -334,52 +622,139 @@ class RunningAttempt:
         self.terminated = False
         self.is_serve_infer = req.operation == "serve_infer"
         self.is_serve_start = req.operation == "serve_start"
+        self.channel: Optional[ExecChannel] = None
+        self.built: Any = None
+        self.serve_port = 0
+        self.health_timeout_s = SERVE_HEALTH_TIMEOUT_S
+        self.exit_report: Optional[TerminationReport] = None
+        self.released = False
+        self.terminating = False
+        self.launch_error = ""
+        self.traceback_text = ""
+
+    # -- introspection -----------------------------------------------------
+    @property
+    def exit_confirmed(self) -> bool:
+        return bool(self.exit_report and self.exit_report.confirmed)
 
     def summary(self) -> Dict[str, Any]:
-        base = {
+        return {
             "attempt_id": self.attempt_id, "job_id": self.job_id,
-            "operation": self.operation, "timeout_s": self.timeout_s,
+            "operation": self.operation,
+            "channel": self.channel.value if self.channel else None,
+            "timeout_s": self.timeout_s,
             "pid": self.jp.pid if self.jp else 0,
             "custody_ok": bool(self.jp and self.jp.custody_ok),
+            "strict_suspend": bool(self.jp and self.jp.strict_suspend),
             "elapsed_s": round(time.time() - self.launched_at, 1) if self.launched_at else 0,
+            "exit_confirmed": self.exit_confirmed,
+            "termination": self.exit_report.to_dict() if self.exit_report else None,
             "trace": self.jp.trace if self.jp else [],
         }
-        return base
+
+    # -- launch ------------------------------------------------------------
+    @staticmethod
+    def assert_channel_contract(req: TaskRequest, built: Any) -> None:
+        """R1 hard assertion: serve_infer may only ever be an HTTP request."""
+        if req.operation == "serve_infer" and built.channel is not ExecChannel.HTTP:
+            raise AssertionError(
+                f"channel contract violated: serve_infer must be HTTP, got {built.channel}")
+
+    def _startup_report(self, reason: str) -> TerminationReport:
+        """Report for a launch that never produced a running tree."""
+        rep = TerminationReport(mode="startup_failure", confirmed=True,
+                                job_terminate_ok=False, active_processes=0,
+                                direct_child_exit=None, error=reason,
+                                detail=f"startup failure: {reason}")
+        self.exit_report = rep
+        return rep
 
     def launch(self) -> bool:
-        import subprocess
         try:
             built = validate_and_build(self.req)
         except Exception as exc:
-            self.sched.store.set_state(self.attempt_id, TaskState.FAILED,
-                                       error=f"pre-launch validation: {exc}", returncode=-1)
+            self.launch_error = f"pre-launch validation: {exc}"
+            self._startup_report(self.launch_error)
+            return False
+
+        assert_channel_invariants(built)
+        self.built = built
+        self.channel = built.channel
+        try:
+            self.assert_channel_contract(self.req, built)
+        except AssertionError as exc:
+            self.launch_error = str(exc)
+            self.sched.store.event(self.attempt_id, self.job_id,
+                                   "channel_contract_violation", self.launch_error)
+            self._startup_report(self.launch_error)
             return False
 
         self.timeout_s = compute_timeout(built.operation, self.req.params,
                                          built.timeout_override)
+
+        # ---- control channel: no child process at all -------------------
+        if built.channel is ExecChannel.CONTROL:
+            self.sched.store.set_state(self.attempt_id, TaskState.STARTING,
+                                       timeout_s=self.timeout_s)
+            self.launched_at = time.time()
+            self.sched.store.event(self.attempt_id, self.job_id, "control_start",
+                                   f"operation={self.operation}")
+            return True
+
+        if built.channel is ExecChannel.HTTP:
+            # Never falls back to CLI. HTTP worker is not implemented in B1.
+            self.launch_error = "HTTP channel unavailable: transport not implemented"
+            self._startup_report(self.launch_error)
+            return False
+
         self.log_path = str(LOGS_DIR / f"sched_{self.attempt_id}.raw.log")
         Path(self.log_path).parent.mkdir(parents=True, exist_ok=True)
-
         self.sched.store.set_state(self.attempt_id, TaskState.STARTING,
-                                   log_path=self.log_path, output_path=built.output_path,
+                                   log_path=self.log_path,
+                                   output_path=built.output_path,
                                    timeout_s=self.timeout_s)
+
+        # §6.1: never spawn a serve on a port somebody else already owns.
+        if self.is_serve_start:
+            self.serve_port = int(built.serve_port or self.req.params.get("port", 8770))
+            try:
+                self.health_timeout_s = max(5, min(600, int(
+                    self.req.params.get("health_timeout_s", SERVE_HEALTH_TIMEOUT_S))))
+            except (TypeError, ValueError):
+                self.health_timeout_s = SERVE_HEALTH_TIMEOUT_S
+            if port_is_listening(HOST, self.serve_port):
+                self.launch_error = (f"serve port {self.serve_port} already has a "
+                                     "listener; refusing to adopt a foreign serve")
+                self.sched.store.event(self.attempt_id, self.job_id,
+                                       "serve_port_busy", self.launch_error)
+                self._startup_report(self.launch_error)
+                return False
 
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
 
-        # Single pipe: stdout=PIPE, stderr=STDOUT. No second pipe -> no deadlock.
+        # R3: strict custody only. Single pipe: stdout=PIPE, stderr=STDOUT.
         self.jp = JobProcess(
             argv=built.argv, cwd=str(PROJECT_ROOT), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            strict_suspend=True,
         )
+        if self.jp.strict_suspend is not True:      # defensive, cannot be True=False
+            self.launch_error = "strict custody not active"
+            self._startup_report(self.launch_error)
+            return False
+
         try:
-            self.jp.start()   # establishes custody or raises -> fail closed
+            self.jp.start()   # strict custody or CustodyError -> fail closed
         except CustodyError as exc:
-            self.jp.close()
-            self.sched.store.set_state(self.attempt_id, TaskState.FAILED,
-                                       error=f"custody failed: {exc}", returncode=-1,
-                                       pid=self.jp.pid,
-                                       proc_creation_time=self.jp.creation_time)
+            rep = self.jp.last_report
+            if rep is None:
+                rep = self._startup_report(f"custody failed: {exc}")
+            rep.error = f"custody failed: {exc}"
+            self.exit_report = rep
+            self.launch_error = f"custody failed: {exc}"
+            self.sched.store.event(self.attempt_id, self.job_id,
+                                   "custody_failed", " | ".join(self.jp.trace[-6:]))
             return False
 
         self.log = SinglePipeLog(self.jp.proc, self.log_path)
@@ -392,19 +767,31 @@ class RunningAttempt:
                                " ".join(self.jp.trace))
         return True
 
+    # -- observation / termination ----------------------------------------
     def poll(self) -> Optional[int]:
         return self.jp.poll() if self.jp else None
 
-    def terminate(self) -> None:
-        if self.terminated:
-            return
+    def terminate(self, timeout_s: float = 8.0) -> TerminationReport:
+        """Terminate with confirmation. Idempotent: the first report wins."""
+        self.terminating = True
+        if self.exit_report is not None:
+            return self.exit_report
         self.terminated = True
-        if self.jp:
-            self.jp.cancel()
+        if self.jp is not None:
+            rep = self.jp.cancel(timeout_s=timeout_s)
+        else:
+            rep = TerminationReport(
+                confirmed=True, mode="startup_failure", job_terminate_ok=None,
+                active_processes=0, direct_child_exit=None,
+                detail="no child process was ever created")
+        self.exit_report = rep
+        return rep
 
     def close(self) -> None:
         if self.jp:
             self.jp.close()
+        if self.log:
+            self.log.join(timeout=2.0)
 
 
 # ---- HTTP layer -----------------------------------------------------------
@@ -443,18 +830,22 @@ class Handler(BaseHTTPRequestHandler):
             aid = p.rsplit("/", 1)[-1]
             return self._send(self.scheduler.status(aid))
         if p == "/api/operations":
-            return self._send({"ok": True, "operations": supported_operations()})
+            return self._send({"ok": True, "operations": supported_operations(),
+                               "channels": {op: _channel_name(op)
+                                            for op in supported_operations()}})
         return self._send({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self) -> None:
         p = urlparse(self.path).path
         if p == "/api/tasks":
-            return self._send(self.scheduler.submit(self._read()))
+            res = self.scheduler.submit(self._read())
+            return self._send(res, 202 if res.get("async") else 200)
         if p.startswith("/api/tasks/") and p.endswith("/cancel"):
             aid = p.split("/")[3]
             return self._send(self.scheduler.cancel(aid))
         if p == "/api/serve/stop":
-            return self._send(self.scheduler.serve_stop())
+            res = self.scheduler.serve_stop()
+            return self._send(res, int(res.get("http_status") or 200))
         return self._send({"ok": False, "error": "not found"}, 404)
 
 

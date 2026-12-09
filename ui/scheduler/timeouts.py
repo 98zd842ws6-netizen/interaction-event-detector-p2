@@ -13,6 +13,8 @@ BASE: Dict[str, int] = {
     "render": 2400,        # single CLI render: high-res / more frames need room
     "serve_infer": 1800,   # one inference request against a served model
     "serve": 86400,        # long-lived serve session; per-request timeout applies instead
+    "serve_start": 86400,  # alias used by the operation whitelist
+    "serve_stop": 300,     # control task: terminate + four-fold confirmation
 }
 
 # Hard ceiling — prevents a pathological request from pinning the GPU forever.

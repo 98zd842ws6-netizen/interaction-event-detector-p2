@@ -19,6 +19,7 @@ class TaskType(str, Enum):
     RENDER = "render"                # tela render via CLI (Popen)
     SERVE = "serve"                  # tela serve process session
     SERVE_INFER = "serve_infer"      # one inference request against a served model
+    SERVE_STOP = "serve_stop"        # scheduler-internal control task (no process)
 
 
 class TaskState(str, Enum):

@@ -110,6 +110,13 @@ class SchedulerClient:
         return self._post(f"/api/tasks/{attempt_id}/cancel", {})
 
     def serve_stop(self) -> Dict[str, Any]:
+        """Queue a serve_stop CONTROL task (plan A) instead of killing inline.
+
+        The response is 202-shaped: {"ok": True, "state": "queued",
+        "attempt_id": ..., "async": True}. The scheduler stops the owner only
+        when the single GPU slot is free, and only after the termination is
+        confirmed. Poll status(attempt_id) for the outcome.
+        """
         return self._post("/api/serve/stop", {})
 
     def state(self) -> Dict[str, Any]:

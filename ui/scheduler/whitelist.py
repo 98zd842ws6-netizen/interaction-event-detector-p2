@@ -4,13 +4,20 @@ C师 requirement 1:
   - NO submit(cmd) arbitrary-command interface.
   - Scheduler validates operation / params / paths against a whitelist.
   - Scheduler builds the Tela argv itself. shell=False only.
+
+B1 revision R1: every operation has ONE explicit execution channel
+(``ExecChannel``). There is no fall-through ``else`` branch: an operation that
+is not explicitly mapped is rejected. ``serve_infer`` is HTTP-only and the HTTP
+transport is not implemented in B1, so it is rejected at validation time instead
+of being silently turned into a CLI render.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .models import TaskRequest
 
@@ -22,9 +29,20 @@ UPLOADS_DIR = PROJECT_ROOT / "uploads"
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 LOGS_DIR = PROJECT_ROOT / "logs"
 
+SERVE_LISTEN_HOST = "127.0.0.1"
+DEFAULT_SERVE_PORT = 8770
+
 
 class ValidationError(Exception):
     """Raised when a structured request fails whitelist validation."""
+
+
+class ExecChannel(str, Enum):
+    """How one operation reaches Tela. Exactly one channel per operation."""
+    CLI = "cli"                      # one-shot ``tela render`` child process
+    SERVE_PROCESS = "serve_process"  # long-lived ``tela serve`` child process
+    HTTP = "http"                    # request to an already-running serve; NO child
+    CONTROL = "control"              # scheduler-internal control task; NO child
 
 
 @dataclass
@@ -34,6 +52,10 @@ class BuiltCommand:
     operation: str
     output_path: str
     timeout_override: Any = None
+    channel: ExecChannel = ExecChannel.CLI
+    http_plan: Optional[Dict[str, Any]] = None      # HTTP channel only
+    serve_port: int = 0                             # SERVE_PROCESS health probe
+
 
 
 # ---- primitive validators -------------------------------------------------
@@ -57,6 +79,15 @@ def _model_file(name: Any, subdir: str, label: str) -> str:
     if not (MODELS_DIR / subdir / path).is_file():
         raise ValidationError(f"{label}: file does not exist: {path}")
     return path
+
+
+# The 0.5.18 install keeps checkpoints either at models/ root or under
+# models/diffusion_models/. Tela receives the bare file name either way.
+CHECKPOINT_SUBDIRS = ("", "diffusion_models")
+
+
+def _checkpoint_present(name: str) -> bool:
+    return any((MODELS_DIR / sub / name).is_file() for sub in CHECKPOINT_SUBDIRS)
 
 
 def _str(value: Any, label: str, lo: int = 1, hi: int = 8000) -> str:
@@ -132,18 +163,62 @@ _OPERATION_TASKTYPE = {
     "render": "render",
     "serve_infer": "serve_infer",
     "serve_start": "serve",
+    "serve_stop": "serve_stop",
 }
+
+# R1: the channel is derived from the operation, in ONE place, explicitly.
+_OPERATION_CHANNEL = {
+    "render": ExecChannel.CLI,
+    "serve_start": ExecChannel.SERVE_PROCESS,
+    "serve_infer": ExecChannel.HTTP,
+    "serve_stop": ExecChannel.CONTROL,
+}
+
+# Channels that create a child process under Job Object custody.
+PROCESS_CHANNELS = (ExecChannel.CLI, ExecChannel.SERVE_PROCESS)
 
 
 def supported_operations() -> List[str]:
     return sorted(_OPERATION_TASKTYPE)
 
 
+def channel_of(operation: str) -> ExecChannel:
+    try:
+        return _OPERATION_CHANNEL[operation]
+    except KeyError:
+        raise ValidationError(f"operation has no explicit execution channel: {operation}")
+
+
+def assert_channel_invariants(built: BuiltCommand) -> BuiltCommand:
+    """Hard R1 invariants. Violation is a programming error, not a user error."""
+    ch = built.channel
+    if ch is ExecChannel.HTTP:
+        # HTTP means "talk to an already-running serve": no process, no argv.
+        if built.argv:
+            raise ValidationError("HTTP channel must not carry argv")
+        if not built.http_plan:
+            raise ValidationError("HTTP channel requires an http_plan")
+    elif ch in PROCESS_CHANNELS:
+        if not built.argv:
+            raise ValidationError(f"{ch.value} channel requires a non-empty argv")
+        if built.http_plan is not None:
+            raise ValidationError(f"{ch.value} channel must not carry an http_plan")
+    elif ch is ExecChannel.CONTROL:
+        if built.argv:
+            raise ValidationError("control channel must not carry argv")
+        if built.http_plan is not None:
+            raise ValidationError("control channel must not carry an http_plan")
+    else:
+        raise ValidationError(f"unknown execution channel: {ch!r}")
+    return built
+
+
+
 # ---- builders -------------------------------------------------------------
 
 def _build_render(argv: List[str], p: Dict[str, Any], out: str) -> Any:
     ckpt = _enum(p.get("checkpoint"), "checkpoint", CHECKPOINTS)
-    if not (MODELS_DIR / ckpt).is_file():
+    if not _checkpoint_present(ckpt):
         raise ValidationError("checkpoint: file not present on disk")
     argv += ["--checkpoint", ckpt]
 
@@ -223,37 +298,91 @@ def _build_with_images(argv: List[str], p: Dict[str, Any]) -> None:
                 argv += [flag, str(path)]
 
 
+def _build_serve(argv: List[str], p: Dict[str, Any]) -> int:
+    """``tela serve`` argv using the calling convention already verified in
+    ui/longjob.py:230-240 (``--listen 127.0.0.1:<port>``, NOT ``--port``)."""
+    ckpt = _enum(p.get("checkpoint"), "checkpoint", CHECKPOINTS)
+    if not _checkpoint_present(ckpt):
+        raise ValidationError("checkpoint: file not present on disk")
+    argv += ["--checkpoint", ckpt]
+
+    quant = p.get("quant", ["dit=int8", "vae-video-dec=int8"])
+    if not isinstance(quant, list) or len(quant) > 8:
+        raise ValidationError("quant: must be a list of at most 8 entries")
+    for q in quant:
+        argv += ["--quant", _match(q, "quant", r"[A-Za-z0-9_-]+=(int8|int4|fp16|bf16|fp8)")]
+
+    lora = str(p.get("lora", "none"))
+    if lora != "none":
+        base = lora.split(":")[0]
+        if base not in LORA_FILES:
+            raise ValidationError("lora: not in whitelist")
+        if not (MODELS_DIR / "loras" / base).is_file():
+            raise ValidationError("lora: file not present on disk")
+        if len(lora.split(":")) > 2:
+            raise ValidationError("lora: at most file[:strength] for serve")
+        if len(lora.split(":")) == 2:
+            _float(lora.split(":")[1], "lora strength", 0.0, 4.0)
+        argv += ["--lora", lora]
+
+    argv += ["--vram-budget", _match(p.get("vram", "8gb"), "vram",
+                                     r"\d+(?:\.\d+)?gb")]
+    port = int(_int(p.get("port", DEFAULT_SERVE_PORT), "port", 1024, 65535))
+    argv += ["--listen", f"{SERVE_LISTEN_HOST}:{port}"]
+    return port
+
+
+def _build_serve_infer_http_plan(p: Dict[str, Any]) -> Dict[str, Any]:
+    """Placeholder for the B1-missing HTTP transport. Never executed."""
+    raise ValidationError(
+        "serve_infer HTTP transport not implemented; operation unavailable")
+
+
 def validate_and_build(req: TaskRequest) -> BuiltCommand:
     op = str(req.operation)
-    if op not in _OPERATION_TASKTYPE:
-        raise ValidationError(f"operation not in whitelist: {op}. Supported: {supported_operations()}")
+    if op not in _OPERATION_CHANNEL:
+        raise ValidationError(
+            f"operation not in whitelist: {op}. Supported: {supported_operations()}")
 
     task_type = _OPERATION_TASKTYPE[op]
     if req.task_type and req.task_type != task_type:
         raise ValidationError(f"task_type mismatch: {req.task_type} != {task_type}")
 
     p = dict(req.params or {})
-    out_name = _safe_filename(
-        p.get("output_name", f"sched_{req.attempt_id}.mp4"),
-        OUTPUTS_DIR, (".mp4",), "output_name",
-    )
-    out = str(OUTPUTS_DIR / out_name)
+    channel = _OPERATION_CHANNEL[op]
 
-    if op == "serve_start":
-        argv = [str(TELA_EXE), "serve",
-                "--checkpoint", _enum(p.get("checkpoint"), "checkpoint", CHECKPOINTS),
-                "--port", _int(p.get("port", 8770), "port", 1024, 65535)]
-        if p.get("vram"):
-            argv += ["--vram-budget", _match(p["vram"], "vram", r"\d+(?:\.\d+)?gb")]
-    else:
+    # ---- explicit branch per operation; no else fall-through -------------
+    if op == "render":
+        out_name = _safe_filename(
+            p.get("output_name", f"sched_{req.attempt_id}.mp4"),
+            OUTPUTS_DIR, (".mp4",), "output_name",
+        )
+        out = str(OUTPUTS_DIR / out_name)
         argv = [str(TELA_EXE), "render"]
         _build_render(argv, p, out)
         _build_with_images(argv, p)
+        built = BuiltCommand(argv=argv, task_type=task_type, operation=op,
+                             output_path=out, timeout_override=p.get("timeout"),
+                             channel=ExecChannel.CLI)
 
-    return BuiltCommand(
-        argv=argv,
-        task_type=task_type,
-        operation=op,
-        output_path=out,
-        timeout_override=p.get("timeout"),
-    )
+    elif op == "serve_start":
+        argv = [str(TELA_EXE), "serve"]
+        port = _build_serve(argv, p)
+        built = BuiltCommand(argv=argv, task_type=task_type, operation=op,
+                             output_path="", timeout_override=p.get("timeout"),
+                             channel=ExecChannel.SERVE_PROCESS, serve_port=port)
+
+    elif op == "serve_infer":
+        # fail closed: the HTTP transport does not exist in B1.
+        _build_serve_infer_http_plan(p)   # always raises ValidationError
+        raise ValidationError("unreachable")   # pragma: no cover
+
+    elif op == "serve_stop":
+        built = BuiltCommand(argv=[], task_type=task_type, operation=op,
+                             output_path="", channel=ExecChannel.CONTROL)
+
+    else:   # pragma: no cover - guarded by _OPERATION_CHANNEL above
+        raise ValidationError(f"operation has no explicit builder: {op}")
+
+    return assert_channel_invariants(built)
+
