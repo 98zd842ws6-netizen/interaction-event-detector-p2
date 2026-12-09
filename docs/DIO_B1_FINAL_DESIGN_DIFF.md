@@ -1,98 +1,121 @@
-# DIO_B1_FINAL_DESIGN — 第四轮修订说明（R3：创建时托管的重新理解）
+# DIO_B1_FINAL_DESIGN — 第五轮修订说明（R3 创建权归属 A/B 与崩溃窗口）
 
 配套：`DIO_B1_FINAL_DESIGN.md`（已同步更新）。
-基线：`b1-design-review` @ `ef8c2a4` → 上一版 `3cf23d7`；代码分支 `b1-scheduler-review` @ `bb2635b` **未动**。
-本轮只提交 R3 的**状态机、所有权时序图、崩溃窗口表、测试设计**；未改 Python 源码、未运行 Tela、未做 GPU 生成、未进 B2。
+基线：`b1-design-review` @ `49e54ba`；代码分支 `b1-scheduler-review` @ `bb2635b` **未动**。
+本轮只改两份文档；未改 Python 源码、未进 B2、未运行 Tela、未做 GPU 生成。
 
 ---
 
-## 一、R3 的目标被重新定义（三件事分开）
+## 一、C师 阻断问题的处理
 
-| 子目标 | 含义 | 本设计的落点 |
-| --- | --- | --- |
-| ① 创建原子性 | 子进程**创建瞬间**就加入目标 Job | `CreateProcessW(EXTENDED_STARTUPINFO_PRESENT)` + `PROC_THREAD_ATTRIBUTE_JOB_LIST`（§5.1 步骤 7-8） |
-| ② 所有权连续性 | Guardian 在**创建之前**持有 Job 句柄副本 | `DuplicateHandle` → 账本 `adopt_job` → **ACK** → 才允许创建（§5.1 步骤 3-5、§5.7 O1） |
-| ③ 退出可证明性 | 必须确认**整棵树**退出才释放槽 | `known_set` + 四分类判定 + `guardian_observed cleanup_complete`（§8.3、§8.4） |
+C师 指出：ACK 只证明 Guardian **在 ACK 那一刻**持有副本；Guardian 在 ACK 后、`CreateProcessW` 前崩溃时，Scheduler 仍会创建——**O1 不成立**，而且"每秒检查 / ACK 超时 / ACK 后立即检查"都消灭不了检查与动作之间的竞态。
 
-上一版把这三件事混在"JobList 创建即入 Job"一句话里；C师 指出这是错的：JobList 只解决①，②靠 ACK 门禁，③靠证据链与独立见证人。
+**处理：承认该竞态不可用检查消除，直接改变创建权归属。** §5.1 先做 A/B 对比，结论是 **A（Guardian 创建）**：
 
----
+- 创建者与持有者是同一个进程、同一段连续调用：`CreateJobObjectW`（Guardian）→ 设/读回限制 → Guardian 自己 `CreateProcessW(JOB_LIST)`，中间不释放句柄、不依赖任何 ACK/许可。
+- **ACK 这一步被整个删掉**：不再有"先许可、后创建"的窗口，因为创建本身就在持有者手里发生。
+- 代价如实列出：Guardian 变创建者（`jobobject.py` 由 Guardian 使用）、能力探测必须移入 Guardian、创建后要把进程句柄/管道读端/Job 副本 dup 给调度器、W5 之前崩溃只能 `BLOCKED`。
 
-## 二、生产路径的 10 步（§5.1）
-
-1. `CreateJobObjectW`
-2. 设置并**读回** `KILL_ON_JOB_CLOSE`（`LimitFlags == 0x2000`，含 breakaway 位即拒绝）
-3. `DuplicateHandle`（Guardian 打开调度器进程，`PROCESS_DUP_HANDLE`）把 Job 句柄副本交给 Guardian
-4. Guardian 登记 `job_token`、账本 `adopt_job` + fsync、返回 **ACK**
-5. **收到 ACK 才允许创建**；无 ACK ⇒ `failed(custody_no_ack)`，不写 `spawn_intent`、不调 `CreateProcessW`
-6. 构造 `STARTUPINFOEXW`（`hStdInput=NUL`、`hStdOutput=hStdError=pipe`、`STARTF_USESTDHANDLES`）
-7. `InitializeProcThreadAttributeList` + `JOB_LIST` + `HANDLE_LIST([pw, nul])`；**先 fsync `spawn_intent`**
-8. `CreateProcessW`（`EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT`）
-9. 用 `pi.hProcess` **同一句柄**核验：PID、creation_time、`IsProcessInJob==TRUE`、`ActiveProcesses>=1`
-10. 核验通过才允许 `RUNNING`
-
-**禁止**：`CREATE_SUSPENDED → Assign → Resume`、`Popen → Assign`、任何自动降级/绕过 JobList 的路径；JobList 探测失败即拒绝 GPU 任务。
-
-**新增的账本记录 `spawn_intent`**（`CreateProcessW` 之前 fsync）是窗口 C 与 D 结论不同的唯一依据：没有它，"从未尝试创建"与"创建后未记录"无法区分。
+方案 B 保留在对比表里，但明确不作为实现选择：它无法把"创建瞬间有第二见证人"从事后检查变成结构事实。
 
 ---
 
-## 三、所有权不变式与时序（§5.7）
+## 二、A 方案的创建时序（§5.7）
 
-| 不变式 | 内容 | 保证手段 |
-| --- | --- | --- |
-| O1 | 创建那一刻，Guardian 已持副本 | ACK 门禁 |
-| O2 | 创建 → E1 落盘，至少一方持句柄 | S 原句柄 + G 副本 |
-| O3 | 句柄只在 E1 之后全关 | `pending_readopt` + 关闭顺序 |
+```
+G: CreateJob + limits(readback) → spawn_intent(fsync) → CreateProcessW(JobList)
+ → 自核验(PID / creation_time / IsProcessInJob / ActiveProcesses)
+ → dup(进程句柄, 管道读端, Job 副本) 给 S → spawn_result + handoff(fsync) → 响应
+S: 收到副本 → 独立复核(同样四项) → RUNNING
+```
 
-成功路径的持有者时间线：`S`（创建前）→ `S+G`（dup 后、创建前）→ `S+G`（创建及之后）→ `S+G`（E1 之后才关）。Job 维度状态机见 §5.7 表（`JOB_CREATED → ADOPT_PENDING → ADOPTED → SPAWN_INTENT → SPAWNED → VERIFIED → RUNNING → TERMINATING → CLEANED / LOST`），与任务状态机分开维护。
+不变式改为：
+- **O1′**：创建瞬间持有者 = 创建者 = Guardian（结构性）；
+- **O2**：创建成功后 S+G 各持一份，任一方存活 Job 即存活；
+- **O3**：句柄只在 `guardian_observed` E1 落盘后才全部关闭。
 
 ---
 
-## 四、创建边界崩溃窗口 A–G（§5.8）
+## 三、崩溃窗口表（§5.8，交付要求）
 
-| 窗口 | 可能存在子进程 | 持句柄 | `KILL_ON_JOB_CLOSE` | 谁确认 | 可否接新任务 | 结论 |
+| 窗口 | 持有者 | 子进程 | KILL 触发 | 有 E1 | 接新任务 | 结论 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A 创建 Job 前 | 否 | 无 | 不适用 | 无需 | 可 | `interrupted(custody_not_started)` → `NORMAL` |
-| B Job 创建后、dup 前 | 否 | S | 触发（空 Job） | 无需 | 可 | `interrupted(custody_aborted_before_adopt)` → `NORMAL` |
-| C G 收到句柄、ACK 前 | **否**（无 ACK 不许创建） | S+G | 不触发 | G（空 Job → E1） | E1 后 | `interrupted`；**双崩**：有 `adopt_job` 无 `spawn_intent` ⇒ 可证明未创建 ⇒ `NORMAL`（唯一"无 E1 也放行"的例外） |
-| D ACK 后、创建前 | 否 | S+G | 不触发 | G（空 Job → E1） | E1 后 | `interrupted`；**双崩**：有 `spawn_intent` 无 `spawn_result` ⇒ 不可区分 ⇒ `BLOCKED` |
-| E 创建期间 | **可能** | S+G | 不触发 | G（终止 + 当前 PID 列表 + `ActiveProcesses==0`） | E1 后 | `interrupted`；双崩 ⇒ `BLOCKED` |
-| F 创建后、核验前 | 是（在 Job 内） | S+G | 不触发 | G（同 E，另加 `spawn_result.pid` 逐项） | E1 后 | 任务不会 `running`；`interrupted`；双崩 ⇒ `BLOCKED` |
-| G S 与 G 同时崩 | 可能 | 无 | **触发**（最后句柄关闭） | 无人 | **不可** | 有 `spawn_intent` ⇒ `BLOCKED(custody_lost_no_witness)`，只能等 `E2` |
+| W1 请求未达/Guardian 不在 | 无 | 否 | 不适用 | 不需要 | 可 | `interrupted(spawn_not_started)` → NORMAL |
+| W2 Job 建好、intent 前崩 | G | 否 | 触发（空 Job） | 不需要 | 可 | `interrupted(custody_aborted_before_spawn)` → NORMAL |
+| W3 intent 后、创建前崩 | 无 | 不确定 | 触发（空 Job） | 不能 | 不可 | `BLOCKED(spawn_intent_without_result)` |
+| W4 创建期间崩 | 无 | 可能 | 触发 | 不能 | 不可 | `BLOCKED` |
+| W5 创建成功、交接前崩 | 无 | 是 | 触发 | 不能 | 不可 | `BLOCKED` |
+| W6 交接后、响应前崩 | G + S | 是 | 不触发 | readopt 成 ⇒ 可 | 复核前不可 | `VERIFY_PENDING` → E1 后 NORMAL；否则 BLOCKED |
+| W7 运行中崩 | G + S | 是 | 不触发 | 同上 | 同上 | 同上 |
+| W8 双崩 | 无 | 可能 | 触发 | 不能 | 不可 | `BLOCKED`；只能等 E2 |
 
-补充（不留给"理论上"）：E 的判据是 G 观测到的 `ActiveProcesses==0` + 空 PID 列表；G 的 `KILL` 触发不等于证据；C 的例外依赖 `spawn_intent` fsync 顺序，实现不满足则该例外作废。
+**C师 列出的六个 ACK 窗口 → A 下的位置**（ACK 已取消）：
 
----
-
-## 五、测试设计（§5.9，T-R3-10..T-R3-18）
-
-| 编号 | 注入 | 断言要点 |
-| --- | --- | --- |
-| T-R3-10 | G 不回 ACK | `CreateProcessW` 调用 0、无 PID、无 `spawn_intent`、`failed(custody_no_ack)` |
-| T-R3-11 | ACK 后、创建前杀 S | G 写 `cleanup_complete(empty_job)`；重启 `interrupted`；无孤儿 |
-| T-R3-12 | `CreateProcessW` 期间杀 S | 已创建则 G 按当前列表确认；未创建则空 Job 证据；无残留 |
-| T-R3-13 | 创建后、核验前杀 S | 任务从未 `running`；E1 含该 pid/creation_time |
-| T-R3-14 | 只杀 G | readopt 成功 / `VERIFY_PENDING` / 复核后才 `NORMAL`；期间拒新任务 |
-| T-R3-15 | 双杀 | 有 `spawn_intent` ⇒ `BLOCKED`（无命令解锁）；无 intent ⇒ C 例外；断言 intent fsync 早于创建 |
-| T-R3-16 | `JOB_LIST` 属性失败 | `unsupported`、拒绝任务、无进程、句柄全关 |
-| T-R3-17 | `HANDLE_LIST` 属性失败 | 同上 + `pw`/`nul` 无泄漏 |
-| T-R3-18 | `CreateProcessW` FALSE | 无残留、句柄全释放、`failed`、`release_job` 有记录 |
-
-每条测试必须记录：**PID、creation_time、Job `ActiveProcesses`、句柄持有者、最终状态**。共同断言：失败路径从不调用 `AssignProcessToJobObject`；进入 `RUNNING` 必须先过核验四步；释放槽必须先有 `guardian_observed` E1（或 `E2`）；测试结束无残留进程与悬挂句柄。
-
----
-
-## 六、四种证据不能互相替代（C师 验收原则）
-
-| 证据类型 | 当前状态 |
+| C师 原窗口 | A 下对应 |
 | --- | --- |
-| 设计（本文件） | ✅ 本轮完成（A–G、时序、状态机、测试设计） |
-| 代码实现 | ❌ 未开始；仓库 `bb2635b` 仍是 `CREATE_SUSPENDED → Assign → Resume` |
-| 模拟测试（T-R3-10..18 等） | ❌ 未编写、未运行 |
-| Windows 实机验证（W6–W16） | ❌ 未运行 |
+| ACK 发送后 Guardian 立即崩溃 | W1/W2（尚无 intent ⇒ 可证明未创建 ⇒ NORMAL） |
+| Scheduler 收到 ACK 后 Guardian 崩溃 | W3（有 intent、无 result ⇒ BLOCKED） |
+| `CreateProcessW` 调用前 Guardian 崩溃 | W3 |
+| `CreateProcessW` 正在执行时 Guardian 崩溃 | W4 |
+| `CreateProcessW` 成功后、身份核验前 Guardian 崩溃 | W5（未交接）/ W6（已交接） |
+| Scheduler 与 Guardian 同时崩溃 | W8 |
 
-**明确不宣称 R3 已解决**：上面四行只有第一行成立。C师 给出的"可宣布解决"五条件（生产源码确实用 JOB_LIST；Guardian 创建前持句柄；边界故障注入全过；实机验证过；无生产降级路径）目前**一条都不满足于代码层**。
+**写死的判据**：W5/W6 的分界是 `handoff` 账本记录；W3/W4/W5/W8 一律 `BLOCKED`（KILL 触发不等于有人看见树退出）；W6/W7 的恢复要求 Scheduler **保留** Job 句柄直到新 Guardian 独立核验，期间崩溃则退化为 W8；W2 的"可证明未创建"依赖 `spawn_intent` 的 fsync 顺序。
+
+---
+
+## 四、两处一致性修正（C师 第四节）
+
+### 4.1 `membership_at_creation_ok` 的定义统一
+
+§5.1 与 §5.4 现在用同一句话定义：**Guardian 主证 + Scheduler 独立复核**。两者都用各自持有的 Job 句柄执行 `IsProcessInJob(child, job)==TRUE` 且 `ActiveProcesses>=1`；三态：
+
+| 值 | 条件 |
+| --- | --- |
+| `verified` | Guardian 与 Scheduler 两侧都为真 |
+| `attested_exited` | Guardian 侧为真，但子进程已瞬间退出（`ActiveProcesses==0` 且退出码≠259），必须带退出码 |
+| `unknown` | 任一侧无法执行/失败 ⇒ 任务 `failed(membership_unknown)`，**不得进入 RUNNING** |
+
+### 4.2 `release_job` 不再接受调度器的结论
+
+- 旧版 `release_job` 带 `report`，并可能写 `cleanup_complete{by:"scheduler"}` —— 这违反"Guardian 必须独立核验"。
+- 新版：`release_job{attempt_id, reason}` 只是**请求**；Guardian 自己查 `ActiveProcesses==0` + `known_set` 逐项四分类（无 `unknown`）后，**自己**写 `cleanup_complete{evidence:"guardian_observed"}`。
+- 调度器自查终止只能写 `cleanup_self_reported{by:"scheduler", evidence:"scheduler_observed"}`，它是审计记录，**不是** `cleanup_complete`，**不是 E1**，不解锁 `BLOCKED`。
+- 与 R7 的关系：`scheduler_observed` 仅用于"Guardian 已死、就地终止"这一路径，并强制进入 `VERIFY_PENDING`。
+
+---
+
+## 五、测试设计（§5.9，T-R3-10..T-R3-21）
+
+| 编号 | 注入 |
+| --- | --- |
+| T-R3-10 | Guardian 不在/不响应 `spawn`（无子进程、无 intent） |
+| T-R3-11 | Job 建好、intent 前杀 G（W2） |
+| T-R3-12 | intent 后、创建前杀 G（W3）⇒ BLOCKED |
+| T-R3-13 | 创建期间杀 G（W4）⇒ BLOCKED；断言 intent fsync 早于创建 |
+| T-R3-14 | 创建成功、交接前杀 G（W5）⇒ BLOCKED |
+| T-R3-15 | 交接后、响应前杀 G（W6）⇒ readopt / VERIFY_PENDING |
+| T-R3-16 | 运行中杀 G（W7） |
+| T-R3-17 | 双杀（W8） |
+| T-R3-18 | Guardian 侧 `JOB_LIST` 失败 |
+| T-R3-19 | Guardian 侧 `HANDLE_LIST` 失败 |
+| T-R3-20 | `CreateProcessW` 返回 FALSE |
+| T-R3-21 | 句柄交接失败（进程句柄/管道读端/Job 副本任一 dup 失败） |
+
+每条记录：PID、creation_time、Job `ActiveProcesses`、句柄持有者、最终状态；共同断言：失败路径从不 `AssignProcessToJobObject`、进 RUNNING 必须先过 membership、释放槽必须先有 E1、结束无残留进程与悬挂句柄。
+
+---
+
+## 六、四种证据状态（不得互相替代）
+
+| 证据 | 状态 |
+| --- | --- |
+| 设计（本轮） | ✅ A/B 对比、W1–W8、测试设计、两处一致性修正完成 |
+| 代码实现 | ❌ 未开始；仓库 `bb2635b` 仍是 `CREATE_SUSPENDED → Assign → Resume` |
+| 模拟测试 | ❌ 未编写、未运行 |
+| Windows 实机验证 | ❌ 未运行 |
+
+**不宣称 R3 已解决。** C师 的五个验收条件（源码用 JOB_LIST / Guardian 创建前持有 / 边界注入全过 / 实机通过 / 无降级路径）在代码层目前一条都不满足。
 
 ---
 
@@ -100,13 +123,16 @@
 
 | 内容 | 章节 |
 | --- | --- |
-| R3 目标三分与第四轮摘要 | §0.1c |
-| 生产 10 步 + ACK 门禁 + 核验 | §5.1 |
-| 句柄白名单 / 探测 / 证据位 | §5.2–§5.4 |
-| O1–O3 不变式、所有权时序、Job 状态机 | §5.7 |
-| 崩溃窗口 A–G | §5.8 |
-| 边界测试 T-R3-10..18 | §5.9 |
-| E1/E2 判定、BLOCKED、VERIFY_PENDING | §8.4–§8.6 |
-| 失败关闭 F-22..F-24 | §12 |
-| 风险 R-25..R-27 | §16 |
-| 实施顺序 P1/P3 更新 | §17 |
+| 第五轮摘要与决策 | §0.1d |
+| A vs B 对比、决策、A 的代价 | §5.1 |
+| 句柄白名单（Guardian 权威持有） | §5.2 |
+| 探测（在 Guardian 内、真实 `[w,nul]`） | §5.3 |
+| 证据位（membership 统一定义） | §5.4 |
+| O1′/O2/O3、时序、Job 状态机 | §5.7 |
+| 崩溃窗口 W1–W8 + ACK 映射 | §5.8 |
+| 测试 T-R3-10..21 | §5.9 |
+| 协议（`job_create`/`spawn`/`release_job` 独立核验/`adopt_existing`） | §8.1 |
+| 守护者丢失处置（含"未拿到副本 ⇒ 直接 BLOCKED"） | §8.5 |
+| 失败关闭 F-22..F-26 | §12 |
+| 风险 R-25..R-27（A 的集中风险、fsync 顺序、创建期崩溃） | §16 |
+| 实施阶段 P1/P3（Guardian 创建） | §17 |
