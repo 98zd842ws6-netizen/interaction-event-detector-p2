@@ -265,7 +265,8 @@ struct ExitEvidence {
     let frames: Int
     let atActual: Double?
     let atRequested: Double?
-    let reason: String
+    /// 关闭原因：distance 优先于 proximity；只有 quality 失败时为 nil（质量不是关闭原因）。
+    let reason: String?
     let failures: [String]
     let points: [ExitPoint]
 }
@@ -840,20 +841,32 @@ func makeExitEvidence(
         let end = min(confirmEndIndex, points.count - 1)
         if from <= end { pts = Array(points[from...end]) }
     }
-    let last = pts.last
+    // 汇总"全部"确认点的失败条件：只看最后一点会丢掉前面点已经出现的证据。
+    // 输出顺序固定 distance -> proximity -> quality，与出现先后无关。
+    var hadDistance = false
+    var hadProximity = false
+    var hadQuality = false
+    for p in pts {
+        if (p.minBodyJointNorm ?? .infinity) > 0.15 { hadDistance = true }
+        if p.proximity != true { hadProximity = true }
+        if !qualityEligiblePoint(p) { hadQuality = true }
+    }
     var failures: [String] = []
-    if let last {
-        if (last.minBodyJointNorm ?? .infinity) > 0.15 { failures.append("distance") }
-        if last.proximity != true { failures.append("proximity") }
-        if !qualityEligiblePoint(last) { failures.append("quality") }
-    }
-    // exitReason 单值，优先级 distance > proximity；质量不是关闭原因（仅记录在 failures）
-    let reason: String
-    if let last, (last.minBodyJointNorm ?? .infinity) > 0.15 {
+    if hadDistance { failures.append("distance") }
+    if hadProximity { failures.append("proximity") }
+    if hadQuality { failures.append("quality") }
+
+    // exitReason 单值：distance 优先于 proximity；
+    // 只有 quality 失败时不得凭空生成 distance/proximity，故为 nil。
+    let reason: String?
+    if hadDistance {
         reason = "distance"
-    } else {
+    } else if hadProximity {
         reason = "proximity"
+    } else {
+        reason = nil
     }
+    let last = pts.last
     let exitPoints = pts.map {
         ExitPoint(actual: $0.actualTime, requested: $0.requestedTime,
                   distance: $0.minBodyJointNorm, proximity: $0.proximity,
@@ -974,9 +987,12 @@ func initEndedWindow(
         return EndedWindow(sustainedId: sustainedId, startIndex: nil, count: 0)
     }
     let confirm = Array(s.points[from...end])
+    // 立即产出需同时满足：两点都合格 + 首尾 actualTime 跨度 >= endedMinDuration。
+    // 跨度不足时不产出，落到下面"最后一点合格则开窗"的分支，由后续点继续拉长跨度。
     if confirm.count >= 2,
        let first = confirm.first, let last = confirm.last,
-       endedQualifies(first), endedQualifies(last) {
+       endedQualifies(first), endedQualifies(last),
+       last.actualTime - first.actualTime >= endedMinDuration - 1e-9 {
         if let rec = makeEndedRecord(s: s, startIndex: from, endIndex: end,
                                      sustainedId: sustainedId, stats: stats,
                                      windows: windows, id: allocateP2Id()) {
@@ -1004,7 +1020,10 @@ func advanceEndedWindow(
     if endedQualifies(p) {
         if w.startIndex == nil { w.startIndex = index }
         w.count += 1
+        // 点数达标还不够，首尾 actualTime 跨度必须 >= endedMinDuration；
+        // 不足时继续累积，等跨度被后续点拉长（不得用点数或 nominalDt 代替）。
         if w.count >= 2, let st = w.startIndex,
+           s.points[index].actualTime - s.points[st].actualTime >= endedMinDuration - 1e-9,
            let rec = makeEndedRecord(s: s, startIndex: st, endIndex: index,
                                      sustainedId: w.sustainedId, stats: stats,
                                      windows: windows, id: allocateP2Id()) {
@@ -2046,6 +2065,30 @@ func runP2SelfTests() -> Bool {
         var stillPossible = false
         if case .possible? = s.chain?.phase { stillPossible = true }
         check("S20b 同帧不升级", evs.isEmpty && stillPossible, "evs=\(evs.count)")
+    }
+
+    // ---------- P2-02：退出失败原因必须汇总全部确认点 ----------
+    do {
+        // A：首点 distance 失败、末点 proximity 失败
+        let a = [mkTestPoint(0.00, d: 0.30, prox: true),
+                 mkTestPoint(0.25, d: 0.10, prox: false)]
+        let ea = makeExitEvidence(points: a, lastContinuationIndex: -1, confirmEndIndex: 1)
+        check("P2-02A failures 汇总", ea.failures == ["distance", "proximity"], "\(ea.failures)")
+        check("P2-02A reason=distance", ea.reason == "distance", "\(String(describing: ea.reason))")
+        check("P2-02A frames 不变", ea.frames == 2)
+
+        // B：只有 quality 失败（不得凭空生成 distance / proximity）
+        let b = [mkTestPoint(0.00, d: 0.10, quality: 0.20, prox: true)]
+        let eb = makeExitEvidence(points: b, lastContinuationIndex: -1, confirmEndIndex: 0)
+        check("P2-02B failures=[quality]", eb.failures == ["quality"], "\(eb.failures)")
+        check("P2-02B reason=nil", eb.reason == nil, "\(String(describing: eb.reason))")
+
+        // C：顺序调换（先 proximity 后 distance），优先级不变
+        let c = [mkTestPoint(0.00, d: 0.10, prox: false),
+                 mkTestPoint(0.25, d: 0.30, prox: true)]
+        let ec = makeExitEvidence(points: c, lastContinuationIndex: -1, confirmEndIndex: 1)
+        check("P2-02C reason 仍为 distance", ec.reason == "distance", "\(String(describing: ec.reason))")
+        check("P2-02C failures 顺序固定", ec.failures == ["distance", "proximity"], "\(ec.failures)")
     }
 
     lines.append(passed ? "SELFTEST=PASS" : "SELFTEST=FAIL")

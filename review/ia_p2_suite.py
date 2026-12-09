@@ -79,6 +79,19 @@ CASES["S25"]=([E(0),E(.25),E(.5),pt(.25,0.05,0.8,"1-2"),pt(.75,0.05,0.8,"1-2"),p
 CASES["S22"]=([E(0),E(.25),E(.5),pt(.55,0.05,0.8,"1-2",act=.55),
               pt(.75,0.05,0.8,"1-3"),pt(1.0,0.05,0.8,"1-3"),pt(1.25,0.05,0.8,"1-3")],("1-2","1-3"),1.0)
 
+# ---- P2-01：ended 实际时间跨度门槛（init 路径：两个确认点先后到达）----
+E5=lambda: [E(i*0.25) for i in range(5)]          # 0.00~1.00，第 5 点升级
+CASES["S26"]=(E5()+[F(1.13),F(1.26)], ("1-2",),1.0)                   # 跨度 0.13 < 0.20 -> 不得产出
+CASES["S27"]=(E5()+[F(1.13),F(1.33)], ("1-2",),1.0)                   # 跨度 0.20 -> 允许
+CASES["S28"]=(E5()+[F(1.13),F(1.43)], ("1-2",),1.0)                   # 跨度 0.30 -> 允许
+# ---- P2-01：advance 路径（init 因跨度不足只开 count=1，锚在 1.26）----
+CASES["S29"]=(E5()+[F(1.13),F(1.26),F(1.39),F(1.52)], ("1-2",),1.0)   # 1.39 时跨度 0.13 不产出；1.52 时 0.26 -> 产出
+CASES["S30"]=(E5()+[F(1.13),F(1.26),F(1.46)], ("1-2",),1.0)           # 跨度 0.20 -> 允许
+CASES["S31"]=(E5()+[F(1.13),F(1.26),F(1.56)], ("1-2",),1.0)           # 跨度 0.30 -> 允许
+# ---- P2-02：退出失败原因汇总（distance 与 proximity 各在一点出现）----
+CASES["S32"]=(E5()+[pt(1.13,0.30,0.8,"1-2","true"), pt(1.26,0.10,0.8,"1-2","false")], ("1-2",),1.0)
+CASES["S33"]=(E5()+[pt(1.13,0.10,0.8,"1-2","false"), pt(1.26,0.30,0.8,"1-2","true")], ("1-2",),1.0)
+
 for k,(rows,pairs,cov) in CASES.items(): build(k,rows,pairs,cov)
 
 fails=[]; lines=[]
@@ -182,6 +195,26 @@ for case in CASES:
     elif case=="S23":
         p1=[x for x in p1rows(rows) if x["eventType"]=="proximity_candidate"]
         ck(case,"P1 不跨 gap 拼事件",len(p1)==1 and near(p1[0]["startActualTime"],0.75),str([(x["startActualTime"],x["endActualTime"]) for x in p1]))
+    elif case in ("S26","S27","S28","S29","S30","S31"):
+        e=[x for x in c if x["eventType"]=="proximity_candidate_ended"]
+        exp={"S26":None,"S27":(1.13,1.33),"S28":(1.13,1.43),
+             "S29":(1.26,1.52),"S30":(1.26,1.46),"S31":(1.26,1.56)}[case]
+        if exp is None:
+            ck(case,"跨度不足不产出 ended",len(e)==0,f"got {len(e)}")
+        else:
+            ok = len(e)==1 and near(e[0]["startActualTime"],exp[0]) and near(e[0]["endActualTime"],exp[1])
+            ck(case,f"ended 区间应为 {exp}",ok,
+               str([(x["startActualTime"],x["endActualTime"]) for x in e]))
+            if e:
+                span=float(e[0]["endActualTime"])-float(e[0]["startActualTime"])
+                ck(case,"跨度 >= 0.20",span>=0.20-1e-6,f"span={span}")
+    elif case in ("S32","S33"):
+        s_rows=[x for x in c if x["eventType"]=="sustained_proximity_candidate"]
+        ck(case,"sustained 存在",len(s_rows)==1)
+        if s_rows:
+            ck(case,"failures 汇总 distance|proximity",
+               s_rows[0]["exitFailures"]=="distance|proximity", s_rows[0]["exitFailures"])
+            ck(case,"reason=distance",s_rows[0]["exitReason"]=="distance", s_rows[0]["exitReason"])
 
 for l in lines: print(l)
 print(f"\nTOTAL={len(lines)} FAILS={len(fails)}")
