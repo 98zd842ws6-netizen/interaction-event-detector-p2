@@ -1,133 +1,117 @@
-# DIO_B1_FINAL_DESIGN — 第六轮修订说明（R3 句柄交接原子性）
+# DIO_B1_FINAL_DESIGN — 第七轮修订说明（E1：正常退出与异常终止统一）
 
 配套：`DIO_B1_FINAL_DESIGN.md`（已同步更新）。
-基线：`b1-design-review` @ `7351e29`；代码分支 `b1-scheduler-review` @ `bb2635b` **未动**。
-本轮只改两份文档；未改 Python、未进 B2、未运行 Tela、未做 GPU 生成、未顺手重构其他章节。
+基线：`b1-design-review` @ `d090ed8`；代码分支 `b1-scheduler-review` @ `bb2635b` **未动**。
+本轮只改两份文档；未改 Python、未跑 Tela、未进 B2、未扩大设计范围。
 
 ---
 
-## 一、C师 指出的洞（本轮要补的）
+## 一、问题：两处 E1 判据不一致
 
-push 式交接：Guardian `DuplicateHandle` 把句柄复制**到 Scheduler 进程**。
-
-1. `DuplicateHandle` 已在 Scheduler 进程创建目标句柄；
-2. Guardian 尚未把目标句柄**值**交给 Scheduler；
-3. Guardian 崩溃。
-
-结果：Scheduler 持有一个**自己不知道值的句柄** ⇒ Job 仍被打开 ⇒ `KILL_ON_JOB_CLOSE` 不一定触发；双方都无法枚举/关闭它。因此 W5/W6 的分界不能只凭 `handoff` 账本记录。
-
----
-
-## 二、A/B 比较（§5.1.2）
-
-| 维度 | A：push（Guardian dup 到 Scheduler） | B：pull（Scheduler 自己 dup） |
-| --- | --- | --- |
-| 目标句柄由谁创建 | Guardian | **Scheduler** |
-| 谁知道目标句柄值 | Guardian（S 只在收到消息后才知道） | **Scheduler（dup 的 out 参数）** |
-| dup 前崩溃 | G 持有；S 无副本 | G 持有；S 无副本 |
-| dup 成功后、值登记前崩溃 | **S 持有未知句柄（本轮的洞）** | 句柄属于 S，S 自己知道；崩溃后随进程销毁 |
-| 部分成功 | G 需推断哪些成功 | S 确切知道自己 dup 了哪些 |
-| G 何时可关源句柄 | 收到 S 确认后（仍可能有未知句柄未登记） | **全程不关，直到 E1** |
-| 未知句柄是否可能出现 | **可能** | **不可能**（创建者=持有者=记录者） |
-
-**选择 B（拉取式）**。理由：H4 由结构保证，而不是靠"再确认一次"。
-
----
-
-## 三、交接协议（§5.1.2）
-
-```
-G: CreateJob → job_created(fsync, 含 job_handle_value) → spawn_intent(fsync)
- → CreateProcessW(JobList) → 自核验 → spawn_result(fsync)
- → handoff_ready{guardian_pid, job/proc/pipe 源句柄值}(fsync) → 响应（源句柄值）
-S: OpenProcess(PROCESS_DUP_HANDLE, G) → 自己 dup Job → 自己 dup 子进程 → 自己 dup 管道读端
- → 用自己刚创建的句柄自查（IsProcessInJob / ActiveProcesses / PID / creation_time）
- → 失败：关闭已成功副本、不 ack、任务 failed
- → 成功：handoff_ack(fsync) → RUNNING
-G: 收到 ack 后只关 proc/pipe 源句柄；**Job 源句柄保留到 E1**
-```
-
-`adopt_existing` 也改为拉取式：新 Guardian 自己从 Scheduler 进程 dup。
-
----
-
-## 四、交接不变式（§5.7，H1–H6）
-
-| 编号 | 要求 |
+| 位置 | 旧要求 |
 | --- | --- |
-| H1 | 目标句柄只由将持有它的进程自己创建（拉取式）；禁止 push |
-| H2 | Guardian 从创建到 E1 全程持 Job 句柄，交接期间不关源句柄 |
-| H3 | Scheduler 只承认自己 dup 并立即验证过的句柄；未 ack 不得 RUNNING |
-| H4 | 不存在"持有者不知道值"的句柄 |
-| H5 | 部分交接失败：S 关已成功副本 → 不 ack → G 终止并确认 |
-| H6 | 账本只记录意图/结果/里程碑，**不替代所有权证明**；E1 只来自 G 对自己句柄的观测 |
+| §8.1 `release_job` | `ActiveProcesses==0` + `known_set` 全部确认 + `unknown==0` |
+| §8.3 清理流程 | 上述条件 **再加** `TerminateJobObject` 返回 TRUE |
+
+正常退出的任务根本不该调用 `TerminateJobObject`，所以按 §8.3 永远拿不到 E1；按 §8.1 又可能在异常终止时漏掉"终止调用是否真的成功"。
 
 ---
 
-## 五、新增崩溃窗口表（§5.8，H1–H8 对应 C师 的 7 个窗口）
+## 二、统一后的 E1（§8.3）
 
-| 编号 | 对应 C师 窗口 | 实际持有 Job 句柄 | 未知句柄 | KILL | E1 | 接新任务 | 结论 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| H1 | dup 执行前 S 崩 | G | 无 | 不触发 | G 能 | E1 后 | `interrupted(handoff_not_started)` |
-| H2 | dup 执行中 S 崩 | G | 无（句柄随将死进程销毁） | 不触发 | G 能 | E1 后 | 同上 |
-| H3 | dup 成功、登记前 S 崩 | G | 无 | 不触发 | G 能 | E1 后 | 同上 |
-| H4 | S 收到句柄、持久化前崩 | G | 无 | 不触发 | G 能 | E1 后 | 同上 |
-| H5 | S 持久化后、发 ack 前崩 | G | 无 | 不触发 | G 能 | E1 后 | 同上 |
-| H6 | G 收到 ack 后、关源句柄前 G 崩 | S（副本） | 无 | **不触发** | S 可 `adopt_existing` 后取得 | 复核前不可 | `VERIFY_PENDING` → E1 后 NORMAL；否则 BLOCKED |
-| H7 | 多句柄部分成功 | G + S（部分） | 无 | 不触发 | G 能 | 复核前不可 | S 关已成功副本、不 ack；G 终止 + E1；`failed(handoff_partial)` |
-| H8 | S 与 G 同崩 | 无 | 无 | 触发 | 不能 | 不可 | `BLOCKED`（有 intent） |
+### 2.1 共同判据（两条路径都必须满足）
 
-创建边界 W1–W8 同步更新：W6 改为"`handoff_ready` 后、任一 dup 前 G 崩 ⇒ BLOCKED"；W7 改为"部分 dup 后 G 崩 ⇒ S 有副本 ⇒ `VERIFY_PENDING`"。
+| 编号 | 判据 |
+| --- | --- |
+| C1 | `QueryInformationJobObject(BasicAccounting).ActiveProcesses == 0`（查询成功） |
+| C2 | `QueryInformationJobObject(BasicProcessIdList)` 列表长度 == 0 |
+| C3 | `known_set` 每项 `result ∈ {gone, pid_reused}`，`unknown_count == 0` |
+| C4 | 直系子进程 `WaitForSingleObject(hProc)==WAIT_OBJECT_0` 且 `GetExitCodeProcess != STILL_ACTIVE` |
+
+- **不再要求 Job 句柄 signaled**（D1 已删除该条件）。
+- C1 与 C2 缺一不可：C1 是计数，C2 是枚举；C3 用于"见过的每个进程"的身份确认，不能单独证明"没有从未见过的孙进程"。
+
+### 2.2 路径 A：正常退出
+
+| 问题 | 答案 |
+| --- | --- |
+| 是否调用 `TerminateJobObject` | **否** |
+| E1 是否要求其返回 TRUE | **否**（压根没调用，字段为 `terminate_job_called=false, terminate_result=null`） |
+| E1 完整字段 | `path="natural_exit"`、`evidence="guardian_observed"`、`child_exit_confirmed`、`child_exit_code`、`job_active_processes=0`、`job_pid_list_len=0`、`items[]`（逐 PID 四分类）、`unknown_count=0`、`job_limit_flags`、`guardian_pid`、`boot_id`、`at`、`prev_hash`、`hash` |
+| 如何证明没有残留孙进程 | C1 + C2 + C3 三者同时；**不靠**"子进程退出码为 0"推断 |
+| 何时允许关句柄/释放槽 | E1 落盘（fsync）之后，按 §8.3.4 顺序 |
+
+### 2.3 路径 B：异常终止（取消/超时/serve_stop/调度器崩溃/交接失败/正常退出但残留）
+
+| 情况 | 处理 |
+| --- | --- |
+| `TerminateJobObject` TRUE 且 C1–C4 全真 | 写 E1（`path="terminated"`, `terminate_result=true`） |
+| FALSE 且树非空 | `cleanup_failed{terminate_failed}`；**保留句柄与槽**；每 30s 重试；不写 E1 |
+| FALSE 但树已空 | **不得伪造成功**：重试（对空 Job 终止应返回 TRUE）；连续 3 次仍 FALSE ⇒ `cleanup_failed{terminate_call_failed_tree_empty}`；槽与句柄保留；`ret` 变 TRUE 且 C1–C4 仍真才写 E1 |
+
+- 字段在 A 的基础上增加 `terminate_job_called=true`、`terminate_result`、`terminate_error`、`terminate_elapsed_s`、`terminate_attempts`。
+- `unknown` 一旦出现，两条路径都不得写 E1（`cleanup_failed{unknown_identity}`），句柄与槽保留。
+
+### 2.4 关闭与释放顺序（两路径相同）
+
+```
+E1 落盘 → 关 G 的 Job 源句柄（及 proc/pipe 源）→ 关 S 的副本 → _release_slot → 清 pending_readopt
+```
+
+顺序违规（先放槽后关句柄、或先关句柄后 E1）一律视为实现错误；T-R3-35 用事件时间戳断言。
 
 ---
 
-## 六、新增测试（T-R3-22..T-R3-30，§5.9）
+## 三、同步修订点（C师 要求逐项）
 
-| 编号 | 注入 | 断言要点 |
-| --- | --- | --- |
-| T-R3-22 | dup 前 S 崩（H1） | G 持源；S 重启 `interrupted`；无孤儿 |
-| T-R3-23 | dup 调用中 S 崩（H2） | S 进程内无残留句柄；G E1 |
-| T-R3-24 | dup 成功、登记前 S 崩（H3） | 无"S 持有但值未登记"句柄；G E1 |
-| T-R3-25 | 登记后、ack 前 S 崩（H4/H5） | 无 ack 记录；G E1；任务 failed |
-| T-R3-26 | ack 后 G 关源句柄前 G 崩（H6） | S 保留副本；新 G 拉取 + 独立核验 ⇒ E1；否则 `VERIFY_PENDING` |
-| T-R3-27 | 部分交接失败（H7） | S 关已成功副本；G E1；`failed(handoff_partial)` |
-| T-R3-28 | 交接期双崩（H8） | `BLOCKED`；仅 E2 可解 |
-| T-R3-29 | **未知句柄不变量** | G 不发 `handoff_ready` 即崩 ⇒ S 内无 Job 句柄；关 G 最后句柄后 KILL **确实触发** |
-| T-R3-30 | **账本≠所有权** | 伪造 `handoff_ack` 但 S 无句柄 ⇒ 不认、不得 RUNNING |
-
-共同断言：不得用账本记录替代实际句柄所有权；未完成交接不得 RUNNING；交接失败不释放槽（除非有 E1）；每条记录 PID、creation_time、`ActiveProcesses`、句柄持有者与句柄值来源、最终状态。
+| 位置 | 改动 |
+| --- | --- |
+| §5.4 证据位 | 新增 `exit_path`（`natural_exit`/`terminated`）与 `e1_confirmed`（C1–C4 + 路径条件） |
+| §5.7 H2 | 补"E1 之后按 §8.3.4 顺序关闭（先 G 源、再 S 副本、最后放槽）" |
+| §8.1 `release_job` | 按 `reason` 分流：`normal_exit` 不调用 Terminate、不要求其返回；其余必须调用并记录；核验 C1–C4 后由 G 自己写 E1 |
+| §8.3 | 整节重写为 8.3.1 共同判据 / 8.3.2 路径 A / 8.3.3 路径 B / 8.3.4 顺序 |
+| §12 F-06 | 改为"C1–C4 任一不满足 ⇒ 不写 E1，转异常终止路径" |
+| §12 F-07 | 改为"FALSE 且树非空，或树空但重试 3 次仍 FALSE ⇒ `cleanup_failed`，槽与句柄保留，不得伪造 E1" |
+| §12 F-25 | 交接失败走异常终止路径：Terminate TRUE + C1–C4 全真才写 E1 |
+| §14 | 新增 T-R3-31..T-R3-35 |
 
 ---
 
-## 七、尚未实现 / 尚未实测（明确标注）
+## 四、新增测试（§14）
+
+| 编号 | 断言 |
+| --- | --- |
+| T-R3-31 | 自然退出、无孙进程 ⇒ 取得 E1（`path=natural_exit`, `terminate_job_called=false`） |
+| T-R3-32 | 自然退出但孙进程残留 ⇒ **不得** E1；转异常终止，确认后按 path=terminated 写 E1 |
+| T-R3-33 | 取消/超时终止成功 ⇒ `terminate_result=true` + C1–C4 ⇒ 取得 E1 |
+| T-R3-34 | Terminate 返回 FALSE 但树已空 ⇒ 不得伪造成功；重试至 TRUE 才 E1；3 次失败 ⇒ `cleanup_failed` 且槽/句柄保留 |
+| T-R3-35 | 两路径都断言顺序：`E1 < 关 G 源 < 关 S 副本 < slot_released` |
+
+---
+
+## 五、尚未实现 / 尚未实测
 
 | 项 | 状态 |
 | --- | --- |
-| 拉取式交接协议（`handoff_ready`/`handoff_ack`/pull dup） | **仅设计**，未实现 |
-| `DuplicateHandle` 跨进程拉取的实际权限/错误码分布 | **未实测**（同用户假设，R-28） |
-| "S 进程内无未知 Job 句柄"的检测方法（句柄表计数/扫描） | **仅设计**；T-R3-29 需在实现后验证 |
-| KILL_ON_JOB_CLOSE 在"关最后一个已知句柄"时确实触发 | 曾实测（同进程 `DuplicateHandle` 场景）；**跨进程形态未实测** |
-| 创建的窗口 W1–W8 / 交接窗口 H1–H8 | **仅设计**，未运行 |
-| 真实 Tela 在托管下的行为 | 未验证（B2） |
+| C1–C4 代码实现与 E1 字段落库 | 未实现 |
+| `TerminateJobObject` 对空 Job 返回 TRUE 的行为 | 文档语义；**本轮未实测** |
+| 连续 3 次 FALSE 的重试策略 | 仅设计 |
+| 自然退出无孙进程 / 有孙进程两条实机路径 | 仅设计 |
+| 事件顺序（E1 < 关源 < 关副本 < 放槽） | 仅设计 |
 
-**不宣称 R3 已解决。** 设计、代码实现、模拟测试、Windows 实机验证四类证据互不替代；本轮只推进了第一类。
+**不宣称 R3 已解决**：设计、代码、模拟测试、实机验证四类证据互不替代；本轮只推进第一类。
 
 ---
 
-## 八、章节索引
+## 六、章节索引
 
 | 内容 | 章节 |
 | --- | --- |
-| 第六轮摘要 | §0.1e |
-| A/B 比较、拉取式协议步骤、失败关闭 | §5.1 |
-| 句柄清单与值来源 | §5.2 |
-| 探测（Guardian 内） | §5.3 |
-| 证据位（membership 三态） | §5.4 |
-| H1–H6 不变式与时序 | §5.7 |
-| W1–W8 + H1–H8 窗口表 | §5.8 |
-| T-R3-10..30 | §5.9 |
-| 协议（`spawn` 只回源句柄值、`handoff_ack`、`adopt_existing` 拉取式） | §8.1 |
-| 守护者丢失处置（含"未拿到副本即 BLOCKED"） | §8.5 |
-| 失败关闭 F-27..F-29 | §12 |
-| 风险 R-28..R-30 | §16 |
-| 实施阶段 P3 | §17 |
+| 第七轮摘要 | §0.1f |
+| 创建/交接（前两轮） | §5.1–§5.9 |
+| 证据位（含 `exit_path`/`e1_confirmed`） | §5.4 |
+| H2 关闭顺序 | §5.7 |
+| E1 共同判据 / A / B / 顺序 | §8.3.1–§8.3.4 |
+| `release_job` 分流 | §8.1 |
+| 失败关闭 F-06/F-07/F-25 | §12 |
+| 测试 T-R3-31..35 | §14 |

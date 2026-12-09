@@ -66,6 +66,17 @@ C师 指出：Guardian 用 `DuplicateHandle` 把句柄**推进** Scheduler 时�
 - **§5.8 新增 H1–H8 交接窗口**，逐项对应 C师 列的 7 个窗口（含"部分成功"与"双方同崩"）。
 - **§5.9 新增 T-R3-22..T-R3-30**：含"未知句柄不变量"与"账本不能替代所有权"两项专门测试。
 
+### 0.1f 第七轮裁定（E1 两路径统一）
+
+C师 指出 §8.1 `release_job` 与 §8.3 Guardian 清理流程的 E1 条件不一致（一处不要求 `TerminateJobObject`，一处要求其返回 TRUE）。本轮统一：
+
+- **§8.3 重写**：E1 拆成「共同判据 C1–C4」+「路径 A 自然退出」+「路径 B 异常终止」+「关闭与放槽顺序」四节。
+  - A：**不调用** `TerminateJobObject`，E1 不要求其返回；证据字段含 `path/child_exit_confirmed/child_exit_code/job_active_processes/job_pid_list_len/items/unknown_count` 等。
+  - B：**必须调用**并记录返回值；`FALSE` 且树非空 ⇒ `cleanup_failed` 保留槽；`FALSE` 但树已空 ⇒ 重试至 TRUE 或连续 3 次失败后 `cleanup_failed(terminate_call_failed_tree_empty)`，**不得伪造成功**。
+  - 两路径共同：C1 `ActiveProcesses==0`、C2 PID 列表为空、C3 `known_set` 全 `gone/pid_reused` 且无 `unknown`、C4 直系子进程 signaled 且退出码≠259；**不再要求 Job 句柄 signaled**。
+- **§8.3.4 关闭顺序**：E1 → 关 G 源句柄 → 关 S 副本 → `_release_slot` → 清 `pending_readopt`；顺序违规视为实现错误。
+- 同步：§5.4 增加 `exit_path`/`e1_confirmed`；§5.7 H2 补关闭顺序；§8.1 `release_job` 按 `reason` 分流；§12 F-06/F-07/F-25 重写；§14 新增 T-R3-31..35。
+
 ### 0.2 D1–D6 总览
 
 | 编号 | C师 修订要求 | 本文落点 | 对上一版设计的实质改变 |
@@ -383,6 +394,8 @@ Guardian 启动时（不创建进程、不触碰 GPU）：
 | `spawn_ok` | G | `CreateProcessW` TRUE | `attempts.spawn_ok` |
 | `membership_at_creation_ok` | **G 主证 + S 独立复核** | G 用自己的 Job 句柄查 `IsProcessInJob(child,job)&&ActiveProcesses>=1`；S 用**自己 dup 的**句柄再查同样两项。两者都真 ⇒ `verified`；仅 G 侧真且子进程已退（`ActiveProcesses==0` 且退出码≠259）⇒ `attested_exited`（须带退出码）；任一侧无法执行 ⇒ `unknown` | `attempts.membership_at_creation_ok`（三态） |
 | `control_verified` | S | `TerminateJobObject` TRUE 且随后 `ActiveProcesses==0` | `attempts.control_verified` |
+| `exit_path` | G | 任务结束方式：`natural_exit`（子进程自然退出，不调 Terminate）或 `terminated`（取消/超时/崩溃/交接失败，必须调 Terminate 且返回 TRUE） | `attempts.exit_path` |
+| `e1_confirmed` | G | §8.3.1 的 C1–C4 全真，且路径专属条件满足（自然退出不要求 Terminate 返回；异常终止要求 `terminate_result==true`） | `attempts.e1_confirmed` |
 
 `unknown` 一律禁止进入 RUNNING（`failed(membership_unknown)`）。
 
@@ -404,7 +417,7 @@ Guardian 启动时（不创建进程、不触碰 GPU）：
 | 编号 | 不变式 | 保证方式 |
 | --- | --- | --- |
 | **H1** | **目标句柄只由将持有它的进程自己创建**（拉取式 dup）；任何进程不得把句柄推进另一个进程 | 协议：G 只发源句柄值，S 自己 `DuplicateHandle` |
-| **H2** | G 从创建到 E1 全程持有 Job 句柄，交接期间不关闭源句柄 | 关闭时机表（§5.2） |
+| **H2** | G 从创建到 E1 落盘全程持有 Job 句柄；交接期间不关源句柄；E1 之后按 §8.3.4 顺序关闭（先 G 源、再 S 副本、最后放槽） | 关闭时机表（§5.2）+ §8.3.4 |
 | **H3** | S 只承认"自己 dup 出来并立即验证过"的句柄；未 `handoff_ack` 不得进入 RUNNING | 步骤 9-10 |
 | **H4** | 不存在"持有者不知道值"的句柄 | 由 H1 直接推出（每个句柄的创建者=持有者=记录者） |
 | **H5** | 部分交接失败：S 关闭已成功的副本 → 不 ack → 报失败；G 终止 + 独立确认 | 步骤 11 |
@@ -580,7 +593,7 @@ PRAGMA user_version = 2;
 | `handoff_ack` | 调度器 | `attempt_id`, `verified:true`, `dup_handles:3` | Guardian 核对自己仍持有源句柄、账本无冲突 → 账本 `handoff_ack` + fsync；**ack 之后**才允许调度器进入 RUNNING（由调度器自身逻辑保证） | `{ok, evidence_seq}` |
 | `attach_child` | 调度器 | `attempt_id`, `pid`, `creation_time` | 并入 `known_set`（Guardian 侧同时已登记） | `{ok}` |
 | `snapshot_processes` | 调度器 | `attempt_id`, `pids:[{pid, creation_time}]` | 合并进 `known_set`（§8.3）；集合变化才写账本 | `{ok, known_count}` |
-| `release_job` | 调度器（**仅请求，不下结论**） | `attempt_id`, `reason` | Guardian **独立核验**：`ActiveProcesses==0` + `known_set` 逐项四分类（无 `unknown`）→ 自己写 `cleanup_complete{evidence:"guardian_observed"}`；**不接受调度器提供的任何"已清理"结论** | `{ok, evidence_seq}` |
+| `release_job` | 调度器（**仅请求，不下结论**） | `attempt_id`, `reason`, `child_exit_code` | Guardian **独立核验** §8.3.1 的 C1–C4；路径由 `reason` 决定：`normal_exit` ⇒ 不调用 Terminate、不要求其返回；其余 ⇒ 必须调用并记录返回值，`false` 时按 §8.3.3 重试或 `cleanup_failed`。核验通过后**自己**写 E1（`cleanup_complete{evidence:"guardian_observed", path}`）；**不接受调度器提供的任何结论** | `{ok, evidence_seq, path}` |
 | `adopt_existing` | 调度器（守护者重启后） | `attempt_id`, `job_token`, `scheduler_pid`, `src_job_handle` | **新 Guardian 自己** `OpenProcess(PROCESS_DUP_HANDLE, scheduler_pid)` → `DuplicateHandle` 到自身（拉取式，值由新 G 得到）→ 账本 `guardian_readopt` + fsync | `{ok, evidence_seq}` |
 | `query_job` | 调度器（恢复期/守护者丢失后） | `attempt_id` | 返回 `ActiveProcesses`、`known_set` 逐项判定、句柄是否仍被持有 | `{ok, active, known:[…], held}` |
 | `cleanup_status` | 调度器 | — | 各 attempt 的清理状态与最近一次读数 | `{ok, jobs:[…]}` |
@@ -644,71 +657,109 @@ CreateNamedPipeW(L"\\\\.\\pipe\\tela-gpu-custody-v1",
 > 证据分级：overlapped I/O、`CancelIoEx`、`ERROR_OPERATION_ABORTED`、`FILE_FLAG_OVERLAPPED` 语义属【文档】；本组合（overlapped connect+read+write、取消、重听、线程卡死降级）**尚未在本机验证**（本轮只允许改文档）⇒【未验证】，由 T-D4-13/16/17/18/19 覆盖。
 
 
-### 8.3 调度器死亡后的清理（D4-C / R5：身份分类不得一律记 gone）
+### 8.3 清理与 E1 证据：正常退出 / 异常终止两条路径（C师 第七轮统一）
+
+> 上一版两处判据不一致：§8.1 `release_job` 只要求 `ActiveProcesses==0` + `known_set` 确认 + `unknown==0`；§8.3 清理流程还额外要求 `TerminateJobObject` 返回 TRUE。本节统一为：
+> **E1 的充分必要条件是"整棵树已可证明为空"；`TerminateJobObject` 是否调用、返回什么，是路径相关字段，而不是通用门槛。**
 
 **身份采集（`known_set`）**
 
 | 时机 | 采集者 | 内容 |
 | --- | --- | --- |
-| 创建进程后立即 | 调度器 → `attach_child` | 直系子进程 `(pid, creation_time)` |
-| 运行期间每 1s | 调度器（watchdog 顺带）→ `snapshot_processes` | `JobObjectBasicProcessIdList` 全量 PID + 每个 PID 的 `creation_time`（`OpenProcess(QUERY_LIMITED)`） |
-| 发起终止前 | 调度器 | 同上一行（确保终止瞬间的集合被看到） |
-| 守护者清理时 | 守护者自己 | 当前 `BasicProcessIdList`，与 `known_set` 合并 |
+| 创建进程后立即 | G（`spawn` 内）→ 并入 | 直系子进程 `(pid, creation_time)` |
+| 运行期间每 1s | S（watchdog 顺带）→ `snapshot_processes` | `BasicProcessIdList` 全量 PID + 每个 PID 的 `creation_time` |
+| 发起终止前 | S | 同上一行（确保终止瞬间的集合被看到） |
+| 清理时 | G 自己 | 当前 `BasicProcessIdList`，与 `known_set` 合并 |
 
-只有"集合变化"时才写账本（`process_snapshot`），避免每秒刷盘。
+**逐项判定（R5，两路径共用）**
 
-**逐项判定：`OpenProcess` 失败不得一律记 `gone`（R5）**
-
-对 `known_set ∪ 当前 PID 列表` 的每个 `(pid, creation_time)`：
-
-| 观察 | 判定 | 能否作为「该进程已退出」的证据 |
+| 观察 | 判定 | 可否作为"已退出"证据 |
 | --- | --- | --- |
-| `OpenProcess` 返回 NULL，`GetLastError()==ERROR_INVALID_PARAMETER(87)` | `gone` | 能（该 PID 当前未分配给任何进程） |
-| `OpenProcess` 返回 NULL，`GetLastError()==ERROR_ACCESS_DENIED(5)` | `unknown` | 不能（进程存在但打不开，身份无法确认） |
-| `OpenProcess` 返回 NULL，其他错误码 | `unknown`（记 `error`） | 不能 |
-| 打开成功，`GetProcessTimes` 失败 | `unknown`（记 `error`） | 不能 |
-| 打开成功 + creation_time 相同 + `GetExitCodeProcess==STILL_ACTIVE` | `live` | 不能（需 `TerminateProcess` 后重判） |
-| 打开成功 + creation_time **不同** | `pid_reused` | 能（原进程已不在，PID 被别的进程复用） |
-| 打开成功 + creation_time 相同 + 退出码 `!= STILL_ACTIVE` | `gone`（附退出码） | 能 |
+| `OpenProcess` NULL + `ERROR_INVALID_PARAMETER(87)` | `gone` | 可 |
+| `OpenProcess` NULL + `ERROR_ACCESS_DENIED(5)` | `unknown` | **不可** |
+| 其他错误 / `GetProcessTimes` 失败 | `unknown` | 不可 |
+| 打开成功、creation_time 相同、仍 `STILL_ACTIVE` | `live` | 不可（需终止后重判） |
+| 打开成功、creation_time 不同 | `pid_reused` | 可 |
+| 打开成功、creation_time 相同、退出码≠259 | `gone`（附退出码） | 可 |
 
-**硬规则**：`known_set` 中只要有一项为 `unknown`，就**不得**产出 `cleanup_complete`、**不得**作为 `E1` 使用 ⇒ 写 `cleanup_failed{reason:"unknown_identity", unknown:[{pid, creation_time, error}]}`，保留句柄重试（fail closed）。
+#### 8.3.1 两路径共同的 E1 判据（全部为真才允许 E1）
 
-**清理流程（守护者，调度器死亡后）**
+| # | 判据 | 采集方式 |
+| --- | --- | --- |
+| C1 | `QueryInformationJobObject(BasicAccounting).ActiveProcesses == 0` | G 用自己的 Job 句柄，查询必须成功 |
+| C2 | `QueryInformationJobObject(BasicProcessIdList)` 列表长度 == 0 | 同上 |
+| C3 | `known_set` 每项 `result ∈ {gone, pid_reused}` 且 `unknown_count == 0` | 逐项四分类（上表） |
+| C4 | 直系子进程：`WaitForSingleObject(hProc)` == `WAIT_OBJECT_0` **且** `GetExitCodeProcess != STILL_ACTIVE` | G 持有的 `pi.hProcess` |
+
+- **不再要求 Job 句柄 signaled**（D1 已删除该条件）；Job 句柄仅用于 C1/C2 查询与终止。
+- C1 与 C2 缺一不可：C1 是计数，C2 是枚举；单靠 C3 不能证明"没有从未被看见的孙进程"。
+
+#### 8.3.2 路径 A：正常退出（子进程自然结束）
+
+- **不调用 `TerminateJobObject`**（`terminate_job_called=false`）；E1 **不要求**该调用返回 TRUE。
+- 触发条件：S 观测到子进程退出（`WaitForSingleObject` 有信号）→ 立即请求 G 做独立核验（`release_job{reason:"normal_exit", child_exit_code}`），G 用**自己的**句柄复核 C1–C4。
+- E1 完整字段（`path="natural_exit"`）：
+
+```json
+{
+  "attempt_id": "...", "token": "...", "evidence": "guardian_observed",
+  "path": "natural_exit",
+  "terminate_job_called": false, "terminate_result": null, "terminate_error": "",
+  "child_exit_confirmed": true, "child_exit_code": 0,
+  "job_active_processes": 0, "job_pid_list_len": 0,
+  "items": [{"pid": 1234, "creation_time": "...", "role": "direct_child",
+             "result": "gone", "exit": 0, "error": ""}],
+  "unknown_count": 0, "job_limit_flags": "0x2000",
+  "guardian_pid": 4321, "boot_id": "...", "at": 1796815000.0,
+  "prev_hash": "...", "hash": "..."
+}
+```
+
+- **如何证明没有残留孙进程**：C1（计数为 0）+ C2（枚举为空）+ C3（每个见过的 PID 都 `gone`/`pid_reused`）。三者同时成立；不靠"子进程退出码为 0"推断。
+- **何时允许关句柄/释放槽**：E1 落盘（fsync）之后，按 §8.3.4 的顺序关闭并释放。
+
+#### 8.3.3 路径 B：异常终止（取消 / 超时 / serve_stop / 调度器崩溃 / 交接失败 / 正常退出但残留）
+
+- **必须调用 `TerminateJobObject`** 并记录 `ret` 与 `GetLastError()`。
+- 判定规则（C师 第七轮第 4 点）：
+
+| 情况 | 处理 |
+| --- | --- |
+| `ret == TRUE` 且 C1–C4 全真 | 写 E1（`path="terminated"`） |
+| `ret == FALSE` 且树**非空**（C1 或 C2 不满足） | `cleanup_failed{reason:"terminate_failed", terminate_error, active:N}`；保留句柄与槽；每 30s 重试；**不得写 E1** |
+| `ret == FALSE` 但树**已空**（C1–C4 全真） | **不得直接判成功**：重试 `TerminateJobObject`（对空 Job 终止应返回 TRUE）；连续 3 次仍 FALSE ⇒ `cleanup_failed{reason:"terminate_call_failed_tree_empty"}`，保留句柄与槽，不释放；`ret` 一旦为 TRUE 且 C1–C4 仍真，才写 E1 |
+
+- E1 完整字段（`path="terminated"`）：
+
+```json
+{
+  "attempt_id": "...", "token": "...", "evidence": "guardian_observed",
+  "path": "terminated",
+  "terminate_job_called": true, "terminate_result": true, "terminate_error": "",
+  "terminate_elapsed_s": 0.031, "terminate_attempts": 1,
+  "child_exit_confirmed": true, "child_exit_code": 1,
+  "job_active_processes": 0, "job_pid_list_len": 0,
+  "items": [ ... ], "unknown_count": 0, "job_limit_flags": "0x2000",
+  "guardian_pid": 4321, "boot_id": "...", "at": 1796815000.0,
+  "prev_hash": "...", "hash": "..."
+}
+```
+
+- `unknown` 的处理（两路径一致）：任一 `unknown` ⇒ 不得 E1，写 `cleanup_failed{reason:"unknown_identity"}`，保留句柄与槽（fail closed）。
+- 失败时**不提前释放**：`TERMINATING` 期间槽由 `_running` 持有；`cleanup_failed` 后继续重试，绝不因为"已经调过终止"就放行。
+
+#### 8.3.4 句柄关闭与 GPU 槽释放顺序（两路径相同，违规视为实现错误）
 
 ```
-1  对每个 adopted 且未 release 的 Job：
-   a  TerminateJobObject(hJob, 1) → 记录 ret + GetLastError
-   b  读当前 BasicProcessIdList（可能为空）
-   c  known_set ∪ 当前列表，逐项按上表判定，得到
-        items = [{pid, creation_time, role, result, exit, error}]
-   d  对仍为 live 的项 TerminateProcess(h,1)，1s 后重新判定
-   e  循环（≤ CLEANUP_DEADLINE=20s）直到：
-        TerminateJobObject 返回 TRUE
-        且 当前 PID 列表为空
-        且 ActiveProcesses==0
-        且 所有已知项 result ∈ {gone, pid_reused}
-        且 unknown_count == 0
-   f  退出码：直系子进程（若句柄仍在）读 GetExitCodeProcess；
-        其余进程能读到就读，读不到如实记 exit:"gone|unknown"（不伪造数字）
-   g  成功 ⇒ 账本 cleanup_complete{
-        attempt_id, token, evidence:"guardian_observed",
-        terminate_ok, active_after:0, items:[…], unknown_count:0,
-        elapsed_s, guardian_pid, boot_id, prev_hash, hash
-      } → fsync → CloseHandle(副本)
-     失败 ⇒ 账本 cleanup_failed{
-        reason, last_error, active_after:N, unknown_count:M, items:[…]
-      }；**不关句柄**，每 30s 重试；重试成功再写 cleanup_complete
-2  写 guardian_idle；继续服务新调度器
+1  G 写 E1（含 path 字段）+ fsync
+2  G 关闭 Job 源句柄（以及 proc/pipe 源句柄，若仍在）
+3  S 关闭自己 dup 的 Job 副本、子进程副本、管道读端
+4  S 调 _release_slot() 释放 GPU 槽，写 slot_released 事件
+5  S 清 pending_readopt（若该 attempt 曾进入 VERIFY_PENDING）
 ```
 
-**覆盖边界（必须写明）**
-
-- `known_set` 只能覆盖"被看到过"的进程。若某个孙进程在两次快照之间**创建又退出**，它可能从未出现在 `known_set` 里——但它退出后不可能仍在运行，而最终判据是「`ActiveProcesses==0` 且当前 PID 列表为空」，因此**存活覆盖是完整的**；`known_set` 用于"身份与退出证据"，不用于"存活穷举"。
-- 1s 快照粒度意味着：一个存活时间 <1s 且**在清理时仍活**的进程不可能漏掉（它会在清理时的当前列表里被看到）。
-- 若进程持续派生新子进程（活锁），20s deadline 到点即记 `cleanup_failed`，槽与 Job 保持占用，交给 `E2`（重启）路径（§8.6）。
-- **权限边界**：若某个进程以更高权限运行，导致 `OpenProcess` 一律 `ERROR_ACCESS_DENIED`，该 attempt 会一直 `cleanup_failed(unknown_identity)` ⇒ 永远不能产出 `E1` ⇒ 只能靠 `E2` 恢复。这是**有意**的 fail closed（见 R-19）。
-
-> 证据分级：`ERROR_INVALID_PARAMETER` 表示 PID 不存在、`ERROR_ACCESS_DENIED` 表示存在但拒绝访问，属【文档】；本机实际错误码分布【未验证】，由 T-D4-15 覆盖。
+- **顺序不可交换**：先放槽后关句柄、或先关句柄后 E1，都会让"槽已释放但树未证明退出"，属实现错误；测试（T-R3-35）用事件时间戳断言 1<2<3<4。
+- 若第 2/3 步关闭失败（句柄无效/重复关闭）⇒ 记录 `close_error`，仍按顺序推进；但第 1 步缺失时不得进入第 4 步。
 
 ### 8.4 新调度器的恢复判定（R7：E1 只认守护者观测；R8：可靠启动纪元）
 
@@ -938,8 +989,8 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | F-03 | `LimitFlags != 0x2000` | 拒绝启动该 Job |
 | F-04 | `CreateProcessW` 失败 | 清理句柄，任务 `failed`，无残留 |
 | F-05 | Guardian `job_create`/`spawn` 失败或无响应 | 本次创建失败（**不创建进程**）；`spawn_intent` 若已写则保留并解释为"未创建"需有 `spawn_result` 缺失 + Guardian 存活证据 |
-| F-06 | 正常退出三项确认不全 | 进 `terminating`，不判 success |
-| F-07 | 终止确认失败 | 槽不释放，任务 `failed(termination unconfirmed)`，事件 `slot_held` |
+| F-06 | 正常退出时 C1–C4 任一不满足（含 `unknown>0`、PID 列表非空） | 不得写 E1；转异常终止路径（§8.3.3）；不判 success |
+| F-07 | 异常终止后 `TerminateJobObject` 返回 FALSE 且树非空，或树已空但重试 3 次仍 FALSE | `cleanup_failed`；**槽与句柄都保留**；任务 `failed(termination unconfirmed)`；事件 `slot_held`；不得伪造 E1 |
 | F-08 | `recovery_state != NORMAL` | 拒绝 GPU 任务（`RECOVERING` 拒绝并等待；`BLOCKED` 持久拒绝） |
 | F-09 | 账本缺失/哈希链断/被删改 | `BLOCKED`（**"无记录"不等于"无进程"**） |
 | F-10 | 端口归属不符且已 owner | 关闭推理入口，保留现场，审计事件 |
@@ -957,7 +1008,7 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | F-22 | Guardian 不在/不响应 `spawn`（未建 Job 或未写 `spawn_intent`） | 不写 `spawn_intent`、不创建进程；任务 `failed(spawn_unreachable)`；账本无 `job_created` 时可直接判 NORMAL（W1） |
 | F-23 | `spawn_intent` 未在 `CreateProcessW` 之前 fsync 成功 | 本次创建失败（不得先创建后记账）；该顺序是 W2/W3 判定的唯一依据 |
 | F-24 | 创建后核验（PID/creation_time/`IsProcessInJob`/`ActiveProcesses`）任一项失败 | 确认式终止 + 任务 `failed`；**不得进入 RUNNING**；不得重试为挂起/Popen 路径 |
-| F-25 | **句柄交接失败**（进程句柄/管道读端/Job 副本任一 dup 失败） | Guardian 终止该 Job 并写 `cleanup_complete`；调度器任务 `failed(handoff_failed)`；账本记 `handoff_failed`；无子进程残留 |
+| F-25 | **句柄交接失败**（进程句柄/管道读端/Job 副本任一 dup 失败） | 走异常终止路径：G 调 Terminate 且返回 TRUE、C1–C4 全真后才写 E1；调度器任务 `failed(handoff_failed)`；无子进程残留；未取得 E1 前不放槽 |
 | F-26 | `membership_at_creation_ok == unknown`（Guardian 与调度器两侧无法确证） | 任务 `failed(membership_unknown)`，不得进入 RUNNING |
 | F-27 | 任何进程尝试把句柄"推"进另一进程（push 式 dup） | 协议层拒绝；只允许拉取式（目标持有者自己 `DuplicateHandle`） |
 | F-28 | 交接部分成功（job 成功、proc/pipe 失败） | S 关闭已成功副本、不写 ack；G 终止 + E1；任务 `failed(handoff_partial)` |
@@ -982,7 +1033,7 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 
 ---
 
-## 14. 测试矩阵（保留原有全部；新增 71 项）
+## 14. 测试矩阵（保留原有全部；新增 76 项）
 
 ### 14.1 保留（不得删除、不得弱化）
 
@@ -1056,6 +1107,11 @@ ALTER TABLE attempts ADD COLUMN pending_readopt INTEGER NOT NULL DEFAULT 0;   --
 | T-R3-28 | **R3/H8** 交接期双崩 | `BLOCKED`；只有 E2 能解 |
 | T-R3-29 | **R3/未知句柄不变量** | G 不发 `handoff_ready` 即崩 ⇒ S 进程内**无** Job 句柄；关闭 G 最后句柄后 `KILL_ON_JOB_CLOSE` **确实触发** |
 | T-R3-30 | **R3/账本≠所有权** | 伪造 `handoff_ack` 但 S 无句柄 ⇒ 不认；不得 RUNNING；`VERIFY_PENDING`/`BLOCKED` |
+| T-R3-31 | **E1/A 自然退出无孙进程** | 子进程正常退出、`ActiveProcesses==0`、PID 列表空、`known_set` 全 `gone` ⇒ 取得 E1（`path="natural_exit"`, `terminate_job_called=false`） |
+| T-R3-32 | **E1/A 自然退出但有孙进程** | 直系子进程 rc=0 但孙进程仍在 ⇒ C2/C1 不满足 ⇒ **不得**写 E1；转异常终止；确认后按 B 路径写 E1 |
+| T-R3-33 | **E1/B 异常终止成功** | 取消/超时 ⇒ `terminate_result==true` + C1–C4 ⇒ 取得 E1（`path="terminated"`） |
+| T-R3-34 | **E1/B 终止返回 FALSE 但树已空** | 不得伪造成功：重试至 TRUE 才 E1；连续 3 次 FALSE ⇒ `cleanup_failed(terminate_call_failed_tree_empty)`，槽与句柄保留 |
+| T-R3-35 | **E1/顺序** | 两路径都断言事件时间戳 `E1 < 关 G 源 < 关 S 副本 < slot_released`；先放槽后关句柄视为失败 |
 | T-R2-5 | `TERMINATING` 持久化 | 进入后重开 DB：状态为 `terminating`，四列有值 |
 | T-R2-6 | `TERMINATING` 期间不启动下一任务 | 槽占用、下一任务保持 `queued`；延迟确认后释放并写 `pending_terminal_state` |
 | T-R2-7 | 终止失败槽不释放 | 注入 `TerminateJobObject=FALSE` ⇒ `failed(termination unconfirmed)`、`slot_held=true` |
